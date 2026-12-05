@@ -17,7 +17,7 @@
 //! ## 容量上限
 //!
 //! 每次写入后按 `last_access` 做 LRU 淘汰，直到总占用回到 `max_bytes` 以内。
-//! 上限永远不会是摆设，也永远不会把缓存清到空（至少保留一条）。
+//! 单条条目也不得让缓存超限。
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -39,6 +39,8 @@ struct IndexEntry {
     /// `[start, end]`，end 含。
     ranges: Vec<[u64; 2]>,
     last_access_ms: u64,
+    #[serde(default)]
+    revision: Option<super::StreamRevision>,
 }
 
 fn to_millis(t: SystemTime) -> u64 {
@@ -59,6 +61,7 @@ pub struct SparseEntry {
     last_access: SystemTime,
     /// 数据文件的实际字节数，容量判定只看内存里这个值，不必每次摸磁盘。
     bytes: u64,
+    revision: Option<super::StreamRevision>,
 }
 
 /// 基于单个增长文件的稀疏缓存。
@@ -108,15 +111,10 @@ impl RangeCacheStore {
         format!("{server_id}/{song_id}")
     }
 
-    fn ensure_dir(&self, server_id: &str) -> PathBuf {
-        let dir = self.root.join(safe_segment(server_id));
-        std::fs::create_dir_all(&dir).ok();
-        dir
-    }
-
     fn file_path(&self, server_id: &str, song_id: &str) -> PathBuf {
+        use sha2::{Digest, Sha256};
         let dir = self.root.join(safe_segment(server_id));
-        dir.join(format!("{}.part", safe_segment(song_id)))
+        dir.join(format!("{:x}.part", Sha256::digest(song_id.as_bytes())))
     }
 
     /// 数据文件对应的索引文件路径（`x.part` → `x.part.idx`）。
@@ -134,6 +132,7 @@ impl RangeCacheStore {
             song_id: song_id.to_string(),
             ranges: entry.ranges.iter().map(|r| [r.start, r.end]).collect(),
             last_access_ms: to_millis(entry.last_access),
+            revision: entry.revision.clone(),
         };
         if let Ok(text) = serde_json::to_string(&index) {
             let _ = std::fs::write(Self::index_path(&entry.file), text);
@@ -187,6 +186,10 @@ impl RangeCacheStore {
                 };
 
                 let data_file = self.file_path(&index.server_id, &index.song_id);
+                if Self::path_key(&path) != Self::path_key(&Self::index_path(&data_file)) {
+                    let _ = std::fs::remove_file(&path);
+                    continue;
+                }
                 let Ok(meta) = std::fs::metadata(&data_file) else {
                     let _ = std::fs::remove_file(&path);
                     continue;
@@ -204,6 +207,7 @@ impl RangeCacheStore {
                             .collect(),
                         last_access: from_millis(index.last_access_ms),
                         bytes: meta.len(),
+                        revision: index.revision,
                     },
                 );
             }
@@ -230,12 +234,7 @@ impl RangeCacheStore {
     pub fn read(&self, server_id: &str, song_id: &str, offset: u64, len: u64) -> RangeRead {
         let key = Self::entry_key(server_id, song_id);
         let mut entries = self.entries.lock().unwrap();
-        let entry = entries.entry(key).or_insert_with(|| SparseEntry {
-            file: self.file_path(server_id, song_id),
-            ranges: Vec::new(),
-            last_access: SystemTime::now(),
-            bytes: 0,
-        });
+        let Some(entry) = entries.get_mut(&key) else { return RangeRead::Miss { offset, len }; };
         entry.last_access = SystemTime::now();
 
         let end = offset.saturating_add(len).saturating_sub(1);
@@ -273,7 +272,22 @@ impl RangeCacheStore {
     /// 写入同时刷新 `.idx`，然后做一次容量收敛——这样上限是实时生效的，
     /// 不需要等下一次启动或用户手动清理。
     pub fn write(&self, server_id: &str, song_id: &str, offset: u64, data: &[u8]) {
+        self.write_revision(server_id, song_id, offset, data, None);
+    }
+
+    pub(crate) fn write_revision(
+        &self,
+        server_id: &str,
+        song_id: &str,
+        offset: u64,
+        data: &[u8],
+        revision: Option<&super::StreamRevision>,
+    ) {
         use std::io::{Seek, SeekFrom, Write};
+        let Some(end) = offset.checked_add(data.len() as u64) else { return; };
+        if data.is_empty() || end > self.config.max_bytes {
+            return;
+        }
         let key = Self::entry_key(server_id, song_id);
         // 确保歌曲所在目录存在，否则 open(.create) 会失败
         let path = self.file_path(server_id, song_id);
@@ -283,55 +297,55 @@ impl RangeCacheStore {
 
         {
             let mut entries = self.entries.lock().unwrap();
+            if let Some(old) = entries.get(&key).filter(|entry| entry.revision.as_ref() != revision) {
+                if !Self::remove_entry_files(old) {
+                    return;
+                }
+                self.total.fetch_sub(old.bytes, Ordering::Relaxed);
+                entries.remove(&key);
+            }
             let entry = entries.entry(key).or_insert_with(|| SparseEntry {
                 file: path.clone(),
                 ranges: Vec::new(),
                 last_access: SystemTime::now(),
                 bytes: 0,
+                revision: revision.cloned(),
             });
             entry.last_access = SystemTime::now();
 
             // 写入数据（用 read+write 模式打开，seek 到 offset 覆盖写入）
             let before = entry.bytes;
-            if let Ok(mut f) = std::fs::OpenOptions::new()
+            let Ok(mut file) = std::fs::OpenOptions::new()
                 .create(true)
-                .read(true)
+                .truncate(false)
                 .write(true)
                 .open(&path)
-            {
-                let _ = f.seek(SeekFrom::Start(offset));
-                let _ = f.write_all(data);
-                // 稀疏文件的大小 = 最高写入偏移 + 1，含中间未下载的空洞；
-                // 与 `total_bytes` 的磁盘统计口径保持一致。
-                if let Ok(meta) = f.metadata() {
-                    entry.bytes = meta.len();
-                }
+            else { return; };
+            let written = file.seek(SeekFrom::Start(offset)).and_then(|_| file.write_all(data));
+            if let Ok(meta) = file.metadata() {
+                entry.bytes = meta.len();
             }
             // 文件只增长，差额即本次真正多占的字节。
             self.total
                 .fetch_add(entry.bytes.saturating_sub(before), Ordering::Relaxed);
 
-            // 记录区间（合并相邻）
-            let new_range = CachedRange {
-                start: offset,
-                end: offset.saturating_add(data.len() as u64).saturating_sub(1),
-            };
-            entry.ranges.push(new_range);
-            entry.ranges.sort_by_key(|r| r.start);
-            // 合并
-            let mut merged: Vec<CachedRange> = Vec::new();
-            for r in entry.ranges.drain(..) {
-                if let Some(last) = merged.last_mut() {
-                    if r.start <= last.end.saturating_add(1) {
-                        last.end = last.end.max(r.end);
-                        continue;
+            if written.is_ok() {
+                entry.ranges.push(CachedRange { start: offset, end: end - 1 });
+                entry.ranges.sort_by_key(|range| range.start);
+                let mut merged: Vec<CachedRange> = Vec::new();
+                for range in entry.ranges.drain(..) {
+                    if let Some(last) = merged.last_mut() {
+                        if range.start <= last.end.saturating_add(1) {
+                            last.end = last.end.max(range.end);
+                            continue;
+                        }
                     }
+                    merged.push(range);
                 }
-                merged.push(r);
-            }
-            entry.ranges = merged;
+                entry.ranges = merged;
 
-            Self::persist_index(server_id, song_id, entry);
+                Self::persist_index(server_id, song_id, entry);
+            }
         }
 
         // 锁已释放，可以安全地做容量收敛（evict 自己要拿锁）。
@@ -342,13 +356,13 @@ impl RangeCacheStore {
     ///
     /// 播放层用它判断能否直接本地读：`segment_start == 0` 时，稀疏文件的字节
     /// 偏移就等于逻辑偏移，可以原样当数据源用，不必拷进临时文件。
-    pub fn prefix_file(&self, server_id: &str, song_id: &str) -> Option<(std::fs::File, u64)> {
+    pub fn prefix_file(&self, server_id: &str, song_id: &str) -> Option<(std::fs::File, u64, Option<super::StreamRevision>)> {
         let key = Self::entry_key(server_id, song_id);
-        let entries = match self.entries.lock() {
+        let mut entries = match self.entries.lock() {
             Ok(g) => g,
             Err(p) => p.into_inner(),
         };
-        let entry = entries.get(&key)?;
+        let entry = entries.get_mut(&key)?;
         // 区间合并后按 start 升序，只有第一段从 0 起才是「可顺序读的前缀」。
         let prefix = entry
             .ranges
@@ -357,7 +371,11 @@ impl RangeCacheStore {
             .map(|r| r.end.saturating_add(1))
             .filter(|len| *len > 0)?;
         let file = std::fs::File::open(&entry.file).ok()?;
-        Some((file, prefix))
+        if file.metadata().ok()?.len() < prefix {
+            return None;
+        }
+        entry.last_access = SystemTime::now();
+        Some((file, prefix, entry.revision.clone()))
     }
 
     /// 该来源（某 server 下所有歌曲）缓存总字节数。`.idx` 不算占用。
@@ -398,9 +416,6 @@ impl RangeCacheStore {
     }
 
     /// 超出上限时按 LRU 淘汰最久未访问的条目，返回释放的字节数。
-    ///
-    /// 至少保留一条：上限被设成极小值时，宁可继续占一点空间，也不要让缓存
-    /// 陷入「写进去、马上被删、下次又未命中」的死循环。
     pub fn evict_if_needed(&self, max_bytes: u64) -> u64 {
         // 快路径：播放时每写一块都会调这里，绝大多数情况没超限，连锁都不用拿。
         if self.total.load(Ordering::Relaxed) <= max_bytes {
@@ -427,29 +442,36 @@ impl RangeCacheStore {
 
         let mut freed = 0u64;
         for (key, _) in order {
-            if total <= max_bytes || entries.len() <= 1 {
+            if total <= max_bytes {
                 break;
             }
-            if let Some(entry) = entries.remove(&key) {
-                let _ = std::fs::remove_file(&entry.file);
-                let _ = std::fs::remove_file(Self::index_path(&entry.file));
+            if let Some(entry) = entries.get(&key).filter(|entry| Self::remove_entry_files(entry)) {
                 total = total.saturating_sub(entry.bytes);
                 freed += entry.bytes;
+                entries.remove(&key);
             }
         }
         self.total.store(total, Ordering::Relaxed);
         freed
     }
 
+    fn remove_entry_files(entry: &SparseEntry) -> bool {
+        match std::fs::remove_file(Self::index_path(&entry.file)) {
+            Ok(()) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return false,
+        }
+        match std::fs::remove_file(&entry.file) {
+            Ok(()) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return false,
+        }
+        true
+    }
+
     /// 清空全部稀疏缓存（数据文件 + 索引）。返回释放字节数。
     pub fn evict_all(&self) -> u64 {
-        let before = self.total_bytes_all();
-        let _ = std::fs::remove_dir_all(&self.root);
-        if let Some(mut entries) = self.entries.lock().ok() {
-            entries.clear();
-        }
-        self.total.store(0, Ordering::Relaxed);
-        before
+        self.evict_if_needed(0)
     }
 
     /// 缓存容量上限。
@@ -602,18 +624,18 @@ mod tests {
     #[test]
     fn orphan_index_is_dropped_on_load() {
         let dir = tmp_dir();
-        {
+        let data_file = {
             let store = store_at(&dir);
             store.write("srv1", "songA", 0, b"0123456789");
-        }
+            store.file_path("srv1", "songA")
+        };
         // 手动删掉数据文件，只留索引。
-        let data_file = dir.join("range").join("srv1").join("songA.part");
         assert!(data_file.exists());
         std::fs::remove_file(&data_file).unwrap();
 
         let reopened = store_at(&dir);
         assert_eq!(reopened.total_bytes_all(), 0);
-        let index_file = dir.join("range").join("srv1").join("songA.part.idx");
+        let index_file = RangeCacheStore::index_path(&data_file);
         assert!(!index_file.exists(), "orphan index should be removed");
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -649,19 +671,23 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// 上限被设得极小也不会清到空：至少留一条，避免「写进去立刻被删」。
     #[test]
-    fn eviction_keeps_at_least_one_entry() {
+    fn single_entry_cannot_exceed_limit() {
         let dir = tmp_dir();
         let store = RangeCacheStore::new(
             &dir,
             CacheConfig {
-                max_bytes: 0,
+                max_bytes: 5,
                 enabled: true,
             },
         );
         store.write("srv1", "songA", 0, b"0123456789");
-        assert_eq!(store.total_bytes_all(), 10, "one entry must survive");
+        assert_eq!(store.total_bytes_all(), 0);
+        store.write("srv1", "songA", 0, b"01234");
+        store.write("srv1", "songA", 5, b"56789");
+        assert_eq!(store.total_bytes_all(), 5);
+        assert_eq!(store.evict_if_needed(0), 5);
+        assert_eq!(store.total_bytes_all(), 0);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -715,7 +741,7 @@ mod tests {
         // 远跳后写入第二段，中间留洞。
         store.write("srv1", "songA", 20, b"abcdefghij");
 
-        let (file, prefix) = store.prefix_file("srv1", "songA").expect("prefix exists");
+        let (file, prefix, _) = store.prefix_file("srv1", "songA").expect("prefix exists");
         assert_eq!(prefix, 10, "prefix must stop at the gap");
         drop(file);
 
@@ -769,11 +795,22 @@ mod tests {
         let store = store_at(&dir);
         store.write("srv1", "songA", 0, b"0123456789");
         assert_eq!(store.total_bytes_all(), 10);
-        assert!(dir
-            .join("range")
-            .join("srv1")
-            .join("songA.part.idx")
-            .exists());
+        assert!(RangeCacheStore::index_path(&store.file_path("srv1", "songA")).exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn persisted_revision_never_merges_with_another_revision() {
+        let dir = tmp_dir();
+        let old = super::super::StreamRevision { etag: "\"old\"".into(), resource: "track".into() };
+        let new = super::super::StreamRevision { etag: "\"new\"".into(), resource: "track".into() };
+        store_at(&dir).write_revision("srv1", "songA", 0, b"old", Some(&old));
+        let store = store_at(&dir);
+        assert_eq!(store.prefix_file("srv1", "songA").unwrap().2, Some(old));
+        store.write_revision("srv1", "songA", 3, b"new", Some(&new));
+        assert!(store.prefix_file("srv1", "songA").is_none());
+        assert_eq!(store.read("srv1", "songA", 0, 6), RangeRead::Miss { offset: 0, len: 6 });
+        assert_eq!(store.read("srv1", "songA", 3, 3), RangeRead::Hit(b"new".to_vec()));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

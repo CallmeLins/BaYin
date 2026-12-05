@@ -23,6 +23,7 @@ pub async fn fetch_stream_songs_internal(
     existing_modified: Option<&HashMap<String, i64>>,
     progress: Option<std::sync::mpsc::Sender<(usize, usize)>>,
     read_tags: bool,
+    checkpoint: Option<std::sync::Arc<source::scan::checkpoint::ScanCheckpoint>>,
 ) -> Result<Vec<ScannedSong>, String> {
     // 连接器 trait 是同步的（内部 pollster 桥接既有 async utils），
     // 这里放入阻塞线程避免阻塞 async 运行时。
@@ -35,6 +36,7 @@ pub async fn fetch_stream_songs_internal(
             existing_owned.as_ref(),
             progress,
             read_tags,
+            checkpoint,
         )
     })
     .await
@@ -57,10 +59,16 @@ fn load_stream_config(
 
 /// 测试流媒体服务器连接
 #[tauri::command]
-pub async fn test_stream_connection(config: StreamServerConfig) -> Result<ConnectionTestResult, String> {
+pub async fn test_stream_connection(
+    db: State<'_, DbState>,
+    mut config: StreamServerConfig,
+    saved_server_id: Option<String>,
+) -> Result<ConnectionTestResult, String> {
+    if let Some(server_id) = saved_server_id {
+        db::servers::fill_saved_credentials(&mut config, load_stream_config(&db, &server_id)?)?;
+    }
     // 连接器 test_connection 是同步的（内部 pollster 桥接），放阻塞线程。
-    let cfg = config.clone();
-    tauri::async_runtime::spawn_blocking(move || source::test_connection(&cfg))
+    tauri::async_runtime::spawn_blocking(move || source::test_connection(&config))
         .await
         .map_err(|e| e.to_string())
 }
@@ -72,7 +80,7 @@ pub async fn fetch_stream_songs(
     cover_cache: State<'_, CoverCacheState>,
 ) -> Result<Vec<ScannedSong>, String> {
     let cache = cover_cache.0.lock().map_err(|e| e.to_string())?.clone_arc();
-    fetch_stream_songs_internal(&config, Some(cache), None, None, false).await
+    fetch_stream_songs_internal(&config, Some(cache), None, None, false, None).await
 }
 
 /// 获取流媒体歌曲的流 URL
@@ -516,7 +524,7 @@ pub async fn webdav_scan_dir_to_db(
             let id = format!("{}-{}", server_id, s.id);
             let existing = existing_metadata.get(&id);
             let use_existing = existing
-                .map(|meta| meta.file_modified == s.file_modified)
+                .map(|meta| s.file_modified.is_some() && meta.file_modified == s.file_modified)
                 .unwrap_or(false);
             let (title, artist, album, duration) = if use_existing {
                 let meta = existing.expect("checked above");

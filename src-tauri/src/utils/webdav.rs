@@ -201,7 +201,7 @@ fn list_dir(client: &Client, headers: &HeaderMap, url: &str) -> Result<Vec<WebDa
         .map_err(|e| format!("PROPFIND 请求失败: {e}"))?;
 
     let status = resp.status().as_u16();
-    if !(200..400).contains(&status) {
+    if !(200..300).contains(&status) {
         return Err(format!("PROPFIND 失败，状态码 {status}"));
     }
 
@@ -212,11 +212,24 @@ fn list_dir(client: &Client, headers: &HeaderMap, url: &str) -> Result<Vec<WebDa
 /// 解析 PROPFIND 响应（纯函数，便于测试）
 fn parse_propfind_response(text: &str, url: &str) -> Result<Vec<WebDavFile>, String> {
     let doc = roxmltree::Document::parse(text).map_err(|e| format!("解析响应失败: {e}"))?;
+    let root = doc.root_element();
+    if root.tag_name().name() != "multistatus" {
+        return Err("PROPFIND 未返回 multistatus 目录清单".into());
+    }
+
+    let require_success = |status: roxmltree::Node<'_, '_>| {
+        let code = status.text().and_then(|text| text.split_whitespace().nth(1))
+            .and_then(|code| code.parse::<u16>().ok());
+        if code.is_some_and(|code| (200..300).contains(&code)) {
+            Ok(())
+        } else {
+            Err(format!("PROPFIND 目录清单包含失败项（状态码 {code:?}）"))
+        }
+    };
 
     let mut files = Vec::new();
-    // descendants 保持文档顺序（深度优先），避免栈导致的逆序
-    for node in doc
-        .descendants()
+    for node in root
+        .children()
         .filter(|n| n.is_element() && n.tag_name().name() == "response")
     {
 
@@ -226,6 +239,8 @@ fn parse_propfind_response(text: &str, url: &str) -> Result<Vec<WebDavFile>, Str
         let mut modified: Option<i64> = None;
         let mut size: Option<u64> = None;
         let mut display_name: Option<String> = None;
+        let mut has_properties = false;
+        let mut property_error = None;
 
         for child in node.children() {
             if !child.is_element() {
@@ -234,7 +249,15 @@ fn parse_propfind_response(text: &str, url: &str) -> Result<Vec<WebDavFile>, Str
             let tag = child.tag_name().name();
             match tag {
                 "href" => href = Some(child.text().unwrap_or("").trim().to_string()),
+                "status" => require_success(child)?,
                 "propstat" => {
+                    if let Some(status) = child.children().find(|node| node.has_tag_name(("DAV:", "status"))) {
+                        if let Err(err) = require_success(status) {
+                            property_error = Some(err);
+                            continue;
+                        }
+                    }
+                    has_properties = true;
                     for prop in child.descendants().filter(|n| n.is_element()) {
                         let name = prop.tag_name().name();
                         if name == "collection" {
@@ -261,10 +284,13 @@ fn parse_propfind_response(text: &str, url: &str) -> Result<Vec<WebDavFile>, Str
             }
         }
 
-        let Some(href) = href else { continue };
-        if href.is_empty() {
-            continue;
+        if !has_properties {
+            if let Some(err) = property_error {
+                return Err(err);
+            }
         }
+        let href = href.filter(|href| !href.is_empty())
+            .ok_or_else(|| "PROPFIND 目录项缺少 href".to_string())?;
         let full_url = join_url(url, &href);
         // 跳过自身目录（href 可能是绝对路径形式）
         if full_url.trim_end_matches('/') == url.trim_end_matches('/') {
@@ -344,29 +370,13 @@ fn parse_http_date(s: &str) -> Option<i64> {
 /// 阻塞逻辑必须在阻塞线程执行，否则 tokio 会 panic。
 /// `progress`: 可选进度回调通道（已处理数, 总数）。
 /// `read_tags`: true=逐首探测标签；false=快速扫描（仅文件名）。
-pub async fn fetch_all_songs(
+pub fn fetch_all_songs(
     config: &StreamServerConfig,
     cover_cache: Option<&CoverCache>,
     existing_modified: Option<&HashMap<String, i64>>,
     progress: Option<ProgressSender<(usize, usize)>>,
     read_tags: bool,
-) -> Result<Vec<ScannedSong>, String> {
-    let cfg = config.clone();
-    let cache = cover_cache.cloned();
-    let existing = existing_modified.cloned();
-    tauri::async_runtime::spawn_blocking(move || {
-        fetch_all_songs_blocking(&cfg, cache.as_ref(), existing.as_ref(), progress, read_tags)
-    })
-    .await
-    .map_err(|e| e.to_string())?
-}
-
-fn fetch_all_songs_blocking(
-    config: &StreamServerConfig,
-    cover_cache: Option<&CoverCache>,
-    existing_modified: Option<&HashMap<String, i64>>,
-    progress: Option<ProgressSender<(usize, usize)>>,
-    read_tags: bool,
+    checkpoint: Option<&crate::source::scan::checkpoint::ScanCheckpoint>,
 ) -> Result<Vec<ScannedSong>, String> {
     let client = build_blocking_client_for(&clean_base_url(config))?;
     let headers = build_auth_headers(config);
@@ -383,8 +393,7 @@ fn fetch_all_songs_blocking(
         existing_modified,
         progress,
         read_tags,
-        // 全库扫描才落断点；浏览目录（scan_dir）是一次性动作，不该碰它。
-        true,
+        checkpoint,
     )
 }
 
@@ -408,15 +417,11 @@ pub fn scan_dir(
         existing_modified,
         progress,
         false,
-        // 浏览单个目录不进全库扫描的断点体系。
-        false,
+        None,
     )
 }
 
 /// 核心扫描：BFS 列目录 + （可选）并行读取元数据
-///
-/// `use_checkpoint`：全库扫描时把 BFS 进度落盘，中断后可续扫；
-/// 浏览目录等一次性调用传 `false`，不去碰扫描的断点。
 fn scan_from(
     client: &Client,
     headers: &HeaderMap,
@@ -426,14 +431,8 @@ fn scan_from(
     existing_modified: Option<&HashMap<String, i64>>,
     progress: Option<ProgressSender<(usize, usize)>>,
     read_tags: bool,
-    use_checkpoint: bool,
+    mut checkpoint: Option<&crate::source::scan::checkpoint::ScanCheckpoint>,
 ) -> Result<Vec<ScannedSong>, String> {
-    let checkpoint = if use_checkpoint {
-        crate::source::scan::checkpoint::current()
-    } else {
-        None
-    };
-
     let mut queue = VecDeque::new();
     let mut audio_urls: Vec<(String, Option<i64>)> = Vec::new();
 
@@ -466,8 +465,11 @@ fn scan_from(
         let entries = match list_dir(client, headers, &dir) {
             Ok(list) => list,
             Err(e) => {
-                log::warn!("[WebDAV] 扫描目录失败 {dir}: {e}");
-                Vec::new()
+                if let Some(cp) = checkpoint {
+                    queue.push_front(dir);
+                    cp.save_queue(&queue);
+                }
+                return Err(format!("WebDAV 目录扫描未完成: {e}"));
             }
         };
         let mut discovered: Vec<(String, Option<i64>)> = Vec::new();
@@ -487,8 +489,10 @@ fn scan_from(
             }
         }
         if !discovered.is_empty() {
-            if let Some(cp) = &checkpoint {
-                cp.append_audio(&discovered);
+            if let Some(cp) = checkpoint {
+                if cp.append_audio(&discovered).is_err() {
+                    checkpoint = None;
+                }
             }
             audio_urls.extend(discovered);
         }
@@ -1273,6 +1277,22 @@ mod tests {
         assert_eq!(song.name, "track 1.mp3");
         assert_eq!(song.url, "https://host/dav/music/track%201.mp3");
         assert!(song.modified.is_some());
+    }
+
+    #[test]
+    fn rejects_incomplete_directory_instead_of_treating_it_as_empty() {
+        let url = "https://host/dav/music/";
+        assert!(parse_propfind_response("<html/>", url).is_err());
+        let denied = SAMPLE_PROPFIND.replace("200 OK", "403 Forbidden");
+        assert!(parse_propfind_response(&denied, url).is_err());
+        let denied_child = r#"<D:multistatus xmlns:D="DAV:"><D:response>
+            <D:href>/dav/music/unavailable/</D:href><D:status>HTTP/1.1 503 Service Unavailable</D:status>
+            </D:response></D:multistatus>"#;
+        assert!(parse_propfind_response(denied_child, url).is_err());
+        let empty = r#"<D:multistatus xmlns:D="DAV:"><D:response><D:href>/dav/music/</D:href>
+            <D:propstat><D:prop><D:resourcetype><D:collection/></D:resourcetype></D:prop>
+            <D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response></D:multistatus>"#;
+        assert!(parse_propfind_response(empty, url).unwrap().is_empty());
     }
 
     #[test]

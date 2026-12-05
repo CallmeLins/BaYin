@@ -401,28 +401,28 @@ pub fn parse_browse_response(xml: &str) -> Result<(Vec<DidlEntry>, u32), String>
 
     // roxmltree 已完成实体解码，`text()` 即为原始的 DIDL-Lite XML。
     let didl = result_node.text().unwrap_or("");
-    let entries = parse_didl(didl);
+    let entries = parse_didl(didl)?;
 
     let total = doc
         .descendants()
         .find(|n| n.is_element() && n.tag_name().name() == "TotalMatches")
         .and_then(|n| n.text())
         .and_then(|t| t.trim().parse::<u32>().ok())
-        .unwrap_or(entries.len() as u32);
+        .ok_or_else(|| "Browse 响应缺少有效的 TotalMatches".to_string())?;
 
     Ok((entries, total))
 }
 
 /// 解析 DIDL-Lite XML 片段。
-pub fn parse_didl(xml: &str) -> Vec<DidlEntry> {
+pub fn parse_didl(xml: &str) -> Result<Vec<DidlEntry>, String> {
     let xml = xml.trim();
     if xml.is_empty() {
-        return Vec::new();
+        return Ok(Vec::new());
     }
-    let doc = match roxmltree::Document::parse(xml) {
-        Ok(d) => d,
-        Err(_) => return Vec::new(),
-    };
+    let doc = roxmltree::Document::parse(xml).map_err(|err| format!("无效的 DIDL-Lite 清单: {err}"))?;
+    if doc.root_element().tag_name().name() != "DIDL-Lite" {
+        return Err("Browse 未返回 DIDL-Lite 清单".into());
+    }
 
     let child_text = |parent: roxmltree::Node, name: &str| -> Option<String> {
         parent
@@ -464,7 +464,7 @@ pub fn parse_didl(xml: &str) -> Vec<DidlEntry> {
             class: child_text(node, "class"),
         });
     }
-    out
+    Ok(out)
 }
 
 /// 解析 UPnP 的 `H:MM:SS[.fff]` 时长。
@@ -564,18 +564,29 @@ pub fn browse(config: &StreamServerConfig, object_id: &str, start: u32, count: u
 
 /// 一次性拉完整容器（自动翻页）。
 pub fn browse_all(config: &StreamServerConfig, object_id: &str) -> Result<Vec<DidlEntry>, String> {
+    collect_browse_pages(|start| browse(config, object_id, start, BROWSE_PAGE))
+}
+
+fn collect_browse_pages(mut fetch: impl FnMut(u32) -> Result<(Vec<DidlEntry>, u32), String>) -> Result<Vec<DidlEntry>, String> {
     let mut out = Vec::new();
     let mut start = 0u32;
+    let mut seen = std::collections::HashSet::new();
+    let mut expected_total = None;
     loop {
-        let (page, total) = browse(config, object_id, start, BROWSE_PAGE)?;
-        let n = page.len() as u32;
+        let (page, total) = fetch(start)?;
+        if *expected_total.get_or_insert(total) != total || page.iter().any(|entry| !seen.insert(entry.id.clone())) {
+            return Err("UPnP 目录分页不一致，扫描未完成".into());
+        }
+        let count = page.len() as u32;
         out.extend(page);
-        start += n;
-        if n == 0 || start >= total || n < BROWSE_PAGE {
-            break;
+        start = start.checked_add(count).ok_or_else(|| "UPnP 分页溢出".to_string())?;
+        if start == total {
+            return Ok(out);
+        }
+        if count == 0 || start > total {
+            return Err("UPnP 目录分页未完整返回".into());
         }
     }
-    Ok(out)
 }
 
 /// 根容器 ID（配置了 `base_path` 则从该容器开始）。
@@ -696,8 +707,7 @@ pub fn fetch_all_songs(
     while let Some(container) = queue.pop() {
         visited += 1;
         if visited > MAX_CONTAINERS {
-            log::warn!("[UPnP] 容器数超过 {MAX_CONTAINERS}，提前停止递归");
-            break;
+            return Err(format!("UPnP 扫描未完成：容器数超过 {MAX_CONTAINERS}"));
         }
         let entries = browse_all(config, &container)?;
         for entry in entries {
@@ -902,7 +912,7 @@ mod tests {
 
     #[test]
     fn parses_didl_entries() {
-        let entries = parse_didl(DIDL);
+        let entries = parse_didl(DIDL).unwrap();
         assert_eq!(entries.len(), 3);
 
         let c = &entries[0];
@@ -977,9 +987,19 @@ mod tests {
 
     #[test]
     fn empty_didl_yields_no_entries() {
-        assert!(parse_didl("").is_empty());
-        assert!(parse_didl("   ").is_empty());
-        assert!(parse_didl("<DIDL-Lite></DIDL-Lite>").is_empty());
+        assert!(parse_didl("").unwrap().is_empty());
+        assert!(parse_didl("   ").unwrap().is_empty());
+        assert!(parse_didl("<DIDL-Lite></DIDL-Lite>").unwrap().is_empty());
+        assert!(parse_didl("<invalid").is_err());
+    }
+
+    #[test]
+    fn browse_continues_on_short_pages_and_rejects_incomplete_results() {
+        let entries = parse_didl(DIDL).unwrap();
+        let all = collect_browse_pages(|start| Ok((vec![entries[start as usize].clone()], 3))).unwrap();
+        assert_eq!(all, entries);
+        assert!(collect_browse_pages(|_| Ok((vec![], 3))).is_err());
+        assert!(collect_browse_pages(|_| Ok((vec![entries[0].clone()], 3))).is_err());
     }
 
     #[test]

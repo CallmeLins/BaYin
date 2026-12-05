@@ -329,8 +329,7 @@ fn walk_audio(
         for e in entries {
             visited += 1;
             if visited > max_entries {
-                log::warn!("[FTP] 目录项超过 {max_entries}，提前停止递归");
-                return Ok(out);
+                return Err(format!("FTP 扫描未完成：目录项超过 {max_entries}"));
             }
             let rel = join_rel(&current, &e.name);
             if e.is_dir {

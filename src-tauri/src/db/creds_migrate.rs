@@ -106,24 +106,6 @@ fn clear_plain(conn: &Connection, server_id: &str, column: &str) -> Result<()> {
     Ok(())
 }
 
-/// 根据某服务的引用 key，从凭据后端读回明文。
-/// - 有引用 key 且后端能读到 → Some(secret)。
-/// - 无引用 key（尚未迁移）或后端无 → None。
-pub fn resolve_secret(
-    store: &dyn CredentialStore,
-    server_id: &str,
-    ref_key: Option<&str>,
-) -> Option<String> {
-    match ref_key {
-        Some(k) => store.get("bayin", k).ok().flatten(),
-        None => {
-            // 尚未迁移 → 用默认 password 引用 key 尝试（多数服务是 password）。
-            let default_key = credential_ref_key(server_id, "password");
-            store.get("bayin", &default_key).ok().flatten()
-        }
-    }
-}
-
 /// 将一条服务器的明文与凭据后端引用键合并解析为「可用于连接的明文凭据」（双通道回退）。
 ///
 /// 这是 A6 消费点改造的**库层纯函数**：迁移引擎会清空 DB 明文并写入引用键，
@@ -139,7 +121,6 @@ pub fn resolve_secret(
 /// 纯逻辑、无 DB 连接、无 IO 失败可传播，故完全可离线单测。
 pub fn resolve_credential_pair(
     store: &dyn CredentialStore,
-    server_id: &str,
     plain_password: &str,
     credential_ref: Option<&str>,
     plain_access_token: Option<String>,
@@ -151,16 +132,7 @@ pub fn resolve_credential_pair(
             Ok(Some(v)) => v,
             _ => plain_password.to_string(),
         },
-        None => {
-            // 未迁移：尝试默认 password 引用 key（某些旧版本迁移可能只写了 credential_ref
-            // 而未写全列），取不到再用明文。
-            let default_key = credential_ref_key(server_id, "password");
-            store
-                .get("bayin", &default_key)
-                .ok()
-                .flatten()
-                .unwrap_or_else(|| plain_password.to_string())
-        }
+        None => plain_password.to_string(),
     };
 
     // access_token：有引用键优先取回；否则保留明文（可能为 None）。
@@ -275,7 +247,7 @@ mod tests {
         store.set("bayin", &oa_key, "k3yringtok").unwrap();
 
         let (pw, tok) = resolve_credential_pair(
-            &store, "srv-1",
+            &store,
             "",                  // 迁移后明文被清空
             Some(&pw_key),
             None,
@@ -289,8 +261,9 @@ mod tests {
     fn resolve_falls_back_to_plaintext_when_not_migrated() {
         // 未迁移：无引用键 → 直接用明文。
         let store = tmp_store();
+        store.set("bayin", &credential_ref_key("srv-1", "password"), "stale").unwrap();
         let (pw, tok) = resolve_credential_pair(
-            &store, "srv-1",
+            &store,
             "plainpw",
             None,
             Some("plaintok".to_string()),
@@ -306,7 +279,7 @@ mod tests {
         let store = tmp_store();
         let pw_key = credential_ref_key("srv-1", "password");
         let (pw, _tok) = resolve_credential_pair(
-            &store, "srv-1",
+            &store,
             "backuppw",
             Some(&pw_key),       // 引用键存在但 store 无此值
             None,
@@ -318,7 +291,7 @@ mod tests {
     #[test]
     fn resolve_keeps_none_access_token_when_not_migrated() {
         let store = tmp_store();
-        let (_pw, tok) = resolve_credential_pair(&store, "srv-1", "pw", None, None, None);
+        let (_pw, tok) = resolve_credential_pair(&store, "pw", None, None, None);
         assert_eq!(tok, None);
     }
 }

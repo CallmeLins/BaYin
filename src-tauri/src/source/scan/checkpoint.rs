@@ -7,16 +7,16 @@
 //! 只管 BFS。元数据探测（`read_tags`）是并行的，重跑代价远小于重列目录。
 //!
 //! 文件布局（`<cache>/scan-checkpoint/<server>/`）：
-//! - `meta.txt`：首行是根 URL，用来判断旧断点是否属于同一次扫描；
+//! - `meta.txt`：格式版本与根 URL，用来判断旧断点是否可以恢复；
 //! - `queue.txt`：剩余待处理目录，整体覆盖（先写 `.tmp` 再 rename）；
 //! - `audio.tsv`：已发现的音频，`<modified>\t<url>`，只追加。
 //!
 //! 断点是尽力而为：任何一次 IO 失败都静默降级成「没有断点」，扫描本身不受影响。
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 /// 每处理这么多个目录落一次队列快照。太小会拖慢扫描，太大丢的进度多。
 const SNAPSHOT_EVERY: usize = 25;
@@ -70,7 +70,7 @@ impl ScanCheckpoint {
     /// 读取上次留下的断点。根 URL 不同说明目录结构调整过，旧断点直接作废。
     pub fn load(&self, root_url: &str) -> Option<CheckpointState> {
         let meta = std::fs::read_to_string(self.meta_path()).ok()?;
-        if meta.trim() != root_url.trim() {
+        if meta != format!("2\n{}\n", root_url.trim()) {
             return None;
         }
         let queue_text = std::fs::read_to_string(self.dir.join(QUEUE_FILE)).ok()?;
@@ -85,7 +85,7 @@ impl ScanCheckpoint {
         // 崩溃可能让同一行写了两遍（append 之后、快照之前），按 url 去重。
         let mut seen = std::collections::HashSet::new();
         let mut audio = Vec::new();
-        for line in audio_text.lines() {
+        for line in audio_text.split_inclusive('\n').filter_map(|line| line.strip_suffix('\n')) {
             let Some((modified, url)) = line.split_once('\t') else {
                 continue;
             };
@@ -109,8 +109,8 @@ impl ScanCheckpoint {
         if std::fs::create_dir_all(&self.dir).is_err() {
             return;
         }
-        let _ = std::fs::write(self.meta_path(), format!("{}\n", root_url.trim()));
-        let _ = std::fs::write(self.dir.join(QUEUE_FILE), b"");
+        let _ = std::fs::write(self.meta_path(), format!("2\n{}\n", root_url.trim()));
+        self.save_queue(&VecDeque::from([root_url.to_string()]));
         let _ = std::fs::write(self.dir.join(AUDIO_FILE), b"");
     }
 
@@ -130,11 +130,11 @@ impl ScanCheckpoint {
     }
 
     /// 追加新发现的音频。
-    pub fn append_audio(&self, items: &[(String, Option<i64>)]) {
-        if items.is_empty() || std::fs::create_dir_all(&self.dir).is_err() {
-            return;
+    pub fn append_audio(&self, items: &[(String, Option<i64>)]) -> std::io::Result<()> {
+        if items.is_empty() {
+            return Ok(());
         }
-        use std::io::Write;
+        use std::io::{Read, Seek, SeekFrom, Write};
         let mut body = String::new();
         for (url, modified) in items {
             match modified {
@@ -142,13 +142,24 @@ impl ScanCheckpoint {
                 None => body.push_str(&format!("\t{url}\n")),
             }
         }
-        if let Ok(mut f) = std::fs::OpenOptions::new()
+        let mut file = std::fs::OpenOptions::new()
             .create(true)
-            .append(true)
-            .open(self.dir.join(AUDIO_FILE))
-        {
-            let _ = f.write_all(body.as_bytes());
+            .read(true)
+            .write(true)
+            .open(self.dir.join(AUDIO_FILE))?;
+        let mut end = file.seek(SeekFrom::End(0))?;
+        while end > 0 {
+            file.seek(SeekFrom::Start(end - 1))?;
+            let mut byte = [0];
+            file.read_exact(&mut byte)?;
+            if byte[0] == b'\n' {
+                break;
+            }
+            end -= 1;
         }
+        file.set_len(end)?;
+        file.seek(SeekFrom::Start(end))?;
+        file.write_all(body.as_bytes())
     }
 
     /// 列完一个目录后调用；每 `SNAPSHOT_EVERY` 个目录落一次队列快照。
@@ -165,45 +176,31 @@ impl ScanCheckpoint {
     }
 }
 
-// ---------------------------------------------------------------------------
-// 进程级当前断点：`scan_from` 在阻塞线程里跑，拿不到 tauri State，
-// 与 A7 的 TrustSnapshot / A5 的 Range 缓存同样的处理方式。
-// ---------------------------------------------------------------------------
+static ACTIVE: OnceLock<Mutex<HashMap<PathBuf, Weak<ScanCheckpoint>>>> = OnceLock::new();
 
-static CURRENT: OnceLock<Mutex<Option<Arc<ScanCheckpoint>>>> = OnceLock::new();
-
-fn slot() -> &'static Mutex<Option<Arc<ScanCheckpoint>>> {
-    CURRENT.get_or_init(|| Mutex::new(None))
-}
-
-/// 开始一次可断点的流媒体扫描，并顺手清理过期断点目录。
-pub fn begin(cache_root: &Path, server_id: &str) -> Arc<ScanCheckpoint> {
-    prune_old(cache_root);
+/// 同一断点目录只允许一个扫描任务持有，不同服务器可以并行。
+pub fn begin(cache_root: &Path, server_id: &str) -> Option<Arc<ScanCheckpoint>> {
+    let mut active = ACTIVE.get_or_init(Default::default).lock().unwrap_or_else(|err| err.into_inner());
+    active.retain(|_, checkpoint| checkpoint.strong_count() != 0);
     let cp = ScanCheckpoint::new(cache_root, server_id);
-    *slot().lock().unwrap_or_else(|e| e.into_inner()) = Some(cp.clone());
-    cp
-}
-
-/// 当前扫描的断点句柄。没有进行中的扫描时返回 `None`。
-pub fn current() -> Option<Arc<ScanCheckpoint>> {
-    slot()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .clone()
-}
-
-/// 扫描结束（成功或失败）后解除绑定。
-pub fn clear() {
-    *slot().lock().unwrap_or_else(|e| e.into_inner()) = None;
+    if active.contains_key(&cp.dir) {
+        return None;
+    }
+    prune_old(cache_root, &active);
+    active.insert(cp.dir.clone(), Arc::downgrade(&cp));
+    Some(cp)
 }
 
 /// 清掉太久没更新的断点目录——用户放弃的扫描不该一直占着磁盘。
-fn prune_old(cache_root: &Path) {
+fn prune_old(cache_root: &Path, active: &HashMap<PathBuf, Weak<ScanCheckpoint>>) {
     let base = cache_root.join("scan-checkpoint");
     let Ok(entries) = std::fs::read_dir(&base) else {
         return;
     };
     for entry in entries.flatten() {
+        if active.contains_key(&entry.path()) {
+            continue;
+        }
         let Ok(meta) = entry.metadata() else {
             continue;
         };
@@ -250,7 +247,7 @@ mod tests {
         cp.append_audio(&[
             ("http://nas/dav/music/1.flac".to_string(), Some(1700000000)),
             ("http://nas/dav/music/2.mp3".to_string(), None),
-        ]);
+        ]).unwrap();
 
         let state = cp.load("http://nas/dav/music").expect("checkpoint exists");
         assert_eq!(state.queue.len(), 2);
@@ -267,7 +264,7 @@ mod tests {
         let root = tmp_dir();
         let cp = ScanCheckpoint::new(&root, "srv1");
         cp.reset("http://nas/dav/music");
-        cp.append_audio(&[("http://nas/dav/music/1.flac".to_string(), None)]);
+        cp.append_audio(&[("http://nas/dav/music/1.flac".to_string(), None)]).unwrap();
 
         assert!(cp.load("http://nas/dav/other").is_none());
         let _ = std::fs::remove_dir_all(&root);
@@ -279,8 +276,8 @@ mod tests {
         let root = tmp_dir();
         let cp = ScanCheckpoint::new(&root, "srv1");
         cp.reset("http://nas/dav/music");
-        cp.append_audio(&[("http://nas/dav/music/1.flac".to_string(), Some(1))]);
-        cp.append_audio(&[("http://nas/dav/music/1.flac".to_string(), Some(1))]);
+        cp.append_audio(&[("http://nas/dav/music/1.flac".to_string(), Some(1))]).unwrap();
+        cp.append_audio(&[("http://nas/dav/music/1.flac".to_string(), Some(1))]).unwrap();
 
         let state = cp.load("http://nas/dav/music").unwrap();
         assert_eq!(state.audio.len(), 1);
@@ -292,12 +289,12 @@ mod tests {
         let root = tmp_dir();
         let cp = ScanCheckpoint::new(&root, "srv1");
         cp.reset("http://nas/dav/music");
-        cp.append_audio(&[("http://nas/dav/music/1.flac".to_string(), None)]);
+        cp.append_audio(&[("http://nas/dav/music/1.flac".to_string(), None)]).unwrap();
 
         cp.reset("http://nas/dav/music");
         let state = cp.load("http://nas/dav/music").unwrap();
         assert!(state.audio.is_empty());
-        assert!(state.queue.is_empty());
+        assert_eq!(state.queue, ["http://nas/dav/music"]);
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -319,14 +316,17 @@ mod tests {
     }
 
     #[test]
-    fn current_slot_follows_begin_and_clear() {
+    fn concurrent_tasks_only_conflict_for_same_server() {
         let root = tmp_dir();
-        clear();
-        assert!(current().is_none());
-        begin(&root, "srvX");
-        assert!(current().is_some());
-        clear();
-        assert!(current().is_none());
+        let first = begin(&root, "srvX").unwrap();
+        let second = begin(&root, "srvY").unwrap();
+        let blocking_task = first.clone();
+        drop(first);
+        assert!(begin(&root, "srvX").is_none());
+        drop(blocking_task);
+        assert!(begin(&root, "srvX").is_some());
+        assert!(begin(&root, "srvY").is_none());
+        drop(second);
         let _ = std::fs::remove_dir_all(&root);
     }
 }

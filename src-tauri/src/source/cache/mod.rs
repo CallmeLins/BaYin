@@ -12,6 +12,12 @@
 
 pub mod range_cache;
 
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct StreamRevision {
+    pub etag: String,
+    pub resource: String,
+}
+
 /// 已缓存区间。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CachedRange {
@@ -73,21 +79,19 @@ fn range_global() -> &'static RwLock<Option<RangeCacheStore>> {
 /// 应用启动 / 容量配置变更后调用：以 `root`（app_cache_dir，内部落到 `range/`）
 /// 初始化进程级 Range 稀疏缓存。禁用时可传 enabled=false（写入路径自动跳过）。
 pub fn init_range_global(root: &std::path::Path, enabled: bool, max_bytes: u64) {
-    let store = RangeCacheStore::new(
+    let mut guard = range_global().write().unwrap_or_else(|err| err.into_inner());
+    *guard = Some(RangeCacheStore::new(
         root,
         CacheConfig {
             max_bytes,
             enabled,
         },
-    );
-    match range_global().write() {
-        Ok(mut g) => *g = Some(store),
-        Err(p) => *p.into_inner() = Some(store),
-    }
+    ));
 }
 
 /// 进程级 Range 缓存是否启用（写入路径据此决定是否落盘）。
-pub fn range_cache_enabled() -> bool {
+#[cfg(test)]
+fn range_cache_enabled() -> bool {
     range_global()
         .read()
         .map(|g| g.as_ref().map(|s| s.enabled()).unwrap_or(false))
@@ -96,25 +100,20 @@ pub fn range_cache_enabled() -> bool {
 
 /// 写透：把播放线程收到的一段字节写入进程级 Range 缓存。幂等、失败静默
 /// （缓存是尽力而为，不得影响播放）。
-pub fn range_cache_write(server_id: &str, song_id: &str, offset: u64, data: &[u8]) {
-    let enabled = range_cache_enabled();
-    if !enabled || data.is_empty() {
-        return;
-    }
+pub(crate) fn range_cache_write(server_id: &str, song_id: &str, offset: u64, data: &[u8], revision: &StreamRevision) {
     if let Ok(guard) = range_global().read() {
-        if let Some(store) = guard.as_ref() {
-            store.write(server_id, song_id, offset, data);
+        if let Some(store) = guard.as_ref().filter(|store| store.enabled()) {
+            store.write_revision(server_id, song_id, offset, data, Some(revision));
         }
     }
 }
 
 /// 取进程级 Range 缓存的「从 0 起连续前缀」：播放层据此判断能否跳过 HTTP。
 ///
-/// 返回 `(只读句柄, 前缀字节数)`；缓存关闭、无该条目或数据文件已丢时返回 `None`。
-pub fn range_cache_prefix_file(
+pub(crate) fn range_cache_prefix_file(
     server_id: &str,
     song_id: &str,
-) -> Option<(std::fs::File, u64)> {
+) -> Option<(std::fs::File, u64, StreamRevision)> {
     let guard = match range_global().read() {
         Ok(g) => g,
         Err(p) => p.into_inner(),
@@ -123,7 +122,8 @@ pub fn range_cache_prefix_file(
     if !store.enabled() {
         return None;
     }
-    store.prefix_file(server_id, song_id)
+    let (file, len, revision) = store.prefix_file(server_id, song_id)?;
+    Some((file, len, revision?))
 }
 
 /// 清空进程级 Range 缓存（数据文件 + 索引），返回释放的字节数。
@@ -158,8 +158,9 @@ mod tests {
         // 启用：写透应落盘，随后可经同键 read 命中。
         init_range_global(&dir, true, 2 << 20);
         assert!(range_cache_enabled());
-        range_cache_write("srvX", "songY", 0, b"0123456789");
-        range_cache_write("srvX", "songY", 10, b"abcdef");
+        let revision = StreamRevision { etag: "\"v1\"".into(), resource: "resource".into() };
+        range_cache_write("srvX", "songY", 0, b"0123456789", &revision);
+        range_cache_write("srvX", "songY", 10, b"abcdef", &revision);
 
         {
             // 用作用域限定读锁 guard 生命周期，确保退出后再进 init_range_global(写锁)。
@@ -174,7 +175,7 @@ mod tests {
         // 关闭后：写透不再落盘，read 保持未命中。
         init_range_global(&dir, false, 2 << 20);
         assert!(!range_cache_enabled());
-        range_cache_write("srvX", "songZ", 0, b"should-not-persist");
+        range_cache_write("srvX", "songZ", 0, b"should-not-persist", &revision);
 
         {
             let guard = range_global().read().unwrap();

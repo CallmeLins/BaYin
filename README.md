@@ -98,7 +98,7 @@ BaYin 支持所有实现了 [Navidrome](https://www.navidrome.org/)、[Jellyfin]
 
 #### 前置要求
 
-- [Node.js](https://nodejs.org/) >= 18
+- [Node.js](https://nodejs.org/) >= 20
 - [Rust](https://www.rust-lang.org/tools/install)
 - [Tauri 依赖](https://tauri.app/start/prerequisites/)
 

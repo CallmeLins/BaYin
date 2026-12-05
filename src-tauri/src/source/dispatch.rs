@@ -1,7 +1,7 @@
 //! 统一分发层：用注册表把"按 server_type 分发"收敛为"按连接器分发"。
 //!
 //! 这些函数是 `commands/streaming.rs` 里旧 if-else 的替代品。调用方只需：
-//! ```rust
+//! ```text
 //! let reg = crate::source::registry();
 //! let conn = connector_for(&reg, &config)?;
 //! conn.fetch_all_songs(...)?;
@@ -43,10 +43,11 @@ pub fn fetch_songs(
     existing_modified: Option<&std::collections::HashMap<String, i64>>,
     progress: Option<super::ScanProgress>,
     read_tags: bool,
+    checkpoint: Option<std::sync::Arc<super::scan::checkpoint::ScanCheckpoint>>,
 ) -> Result<Vec<ScannedSong>, String> {
     let reg = registry();
     let conn = reg.resolve(config)?;
-    conn.fetch_all_songs(config, cover_cache, existing_modified, progress, read_tags)
+    conn.fetch_all_songs(config, cover_cache, existing_modified, progress, read_tags, checkpoint)
 }
 
 /// 生成流 URL。

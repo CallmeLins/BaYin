@@ -122,7 +122,7 @@ pub fn db_save_stream_server(
     config: StreamServerInput,
 ) -> Result<String, String> {
     let conn = db.0.lock().map_err(|e| e.to_string())?;
-    db::servers::save_stream_server(&conn, &config).map_err(|e| e.to_string())
+    db::servers::save_stream_server(&conn, db.credential_store(), &config)
 }
 
 /// Delete stream server and its associated songs
@@ -237,7 +237,7 @@ pub fn db_migrate_from_localstorage(
             user_id: config.user_id,
             enabled: None,
         };
-        Some(db::servers::save_stream_server(&conn, &input).map_err(|e| e.to_string())?)
+        Some(db::servers::save_stream_server(&conn, db.credential_store(), &input)?)
     } else {
         None
     };

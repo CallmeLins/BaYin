@@ -247,14 +247,13 @@ pub fn scan_dir(
     }
 
     // 先收集待处理文件，才能给出准确的进度总数。
-    let files: Vec<PathBuf> = walkdir::WalkDir::new(&root)
-        .follow_links(false)
-        .into_iter()
-        .filter_map(|e| e.ok())
-        .filter(|e| e.file_type().is_file())
-        .map(|e| e.into_path())
-        .filter(|p| is_audio_file(p))
-        .collect();
+    let mut files = Vec::new();
+    for entry in walkdir::WalkDir::new(&root).follow_links(false) {
+        let entry = entry.map_err(|err| format!("目录扫描未完成: {err}"))?;
+        if entry.file_type().is_file() && is_audio_file(entry.path()) {
+            files.push(entry.into_path());
+        }
+    }
 
     let total = files.len();
     let mut out = Vec::with_capacity(total);

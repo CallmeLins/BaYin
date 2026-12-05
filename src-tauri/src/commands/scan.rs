@@ -33,7 +33,7 @@ pub async fn scan_local_to_db(
 ) -> Result<ScanResult, String> {
     let start_time = Instant::now();
     let min_duration = options.min_duration.unwrap_or(0.0);
-    let batch_size = options.batch_size;
+    validate_local_roots(&options.directories)?;
 
     // Get cover cache for use in parallel processing
     let cache = cover_cache.0.lock().map_err(|e| e.to_string())?.clone_arc();
@@ -43,7 +43,10 @@ pub async fn scan_local_to_db(
     let mut dirs_sorted = options.directories.clone();
     dirs_sorted.sort();
     dirs_sorted.dedup();
-    let source_key = format!("local:{}", dirs_sorted.join("|"));
+    let source_key = format!(
+        "local-v2:{}",
+        serde_json::to_string(&dirs_sorted).map_err(|err| err.to_string())?
+    );
     // 上次收集到的待处理文件清单（resume 状态内容，换行分隔的绝对路径）。
     let mut resumed_paths: Option<Vec<PathBuf>> = None;
 
@@ -80,6 +83,7 @@ pub async fn scan_local_to_db(
     }
 
     // Phase 1: Collect all audio file paths（若命中断点则跳过遍历，直接复用）
+    let resumed = resumed_paths.is_some();
     let audio_paths: Vec<PathBuf> = match resumed_paths {
         Some(paths) => {
             // 复用断点清单前先确认每个文件仍存在、仍是音频，剔除失效项。
@@ -113,23 +117,7 @@ pub async fn scan_local_to_db(
                 },
             );
 
-            let mut collected: Vec<PathBuf> = Vec::new();
-            for dir in &options.directories {
-                let dir_path = Path::new(dir);
-                if !dir_path.exists() {
-                    continue;
-                }
-                for entry in WalkDir::new(dir_path)
-                    .follow_links(true)
-                    .into_iter()
-                    .filter_map(|e| e.ok())
-                {
-                    let path = entry.path();
-                    if path.is_file() && is_audio_file(path) {
-                        collected.push(path.to_path_buf());
-                    }
-                }
-            }
+            let collected = collect_local_audio_paths(&options.directories)?;
 
             // 收集完成后立即落库一份断点：若后续阶段被中断，下次可从此复用。
             // 用 BTreeSet 序列化保证内容稳定、可去重。
@@ -154,12 +142,11 @@ pub async fn scan_local_to_db(
     };
 
     let total_files = audio_paths.len();
+    let inventory: HashSet<String> = audio_paths.iter().map(|path| path.to_string_lossy().into_owned()).collect();
 
     // Phase 2: Check which files need scanning (for incremental mode)
     let files_to_scan: Vec<PathBuf>;
     let mut skipped_count = 0;
-    // 增量扫描前已入库的文件路径，用于把本轮写入拆成「新增 / 更新」。
-    let mut existing_file_paths: HashSet<String> = HashSet::new();
 
     match options.mode {
         ScanMode::Incremental => {
@@ -186,9 +173,6 @@ pub async fn scan_local_to_db(
                     .collect()
             };
 
-            // 快照：写入阶段据此把每首歌拆成「新增 / 更新」。
-            existing_file_paths = existing_files.keys().cloned().collect();
-
             // Filter to only files that are new or modified
             files_to_scan = audio_paths
                 .into_iter()
@@ -204,7 +188,7 @@ pub async fn scan_local_to_db(
                                             .duration_since(std::time::UNIX_EPOCH)
                                             .map(|d| d.as_secs() as i64)
                                             .unwrap_or(0);
-                                        if file_mtime > *db_mtime {
+                                        if file_mtime != *db_mtime {
                                             true // File modified, rescan
                                         } else {
                                             skipped_count += 1;
@@ -309,6 +293,12 @@ pub async fn scan_local_to_db(
         .collect();
 
     let errors = error_count.load(Ordering::Relaxed);
+    validate_local_roots(&options.directories)?;
+    let can_remove = errors == 0
+        && (!resumed || {
+            let fresh = collect_local_audio_paths(&options.directories)?;
+            fresh.iter().map(|path| path.to_string_lossy().into_owned()).collect::<HashSet<_>>() == inventory
+        });
 
     // Phase 4: Save to database in batches
     emit_progress(
@@ -323,104 +313,32 @@ pub async fn scan_local_to_db(
         },
     );
 
-    let added_count;
-    let updated_count;
-    {
+    let (added_count, updated_count, removed_count, total_songs) = {
         let mut conn = db.0.lock().map_err(|e| e.to_string())?;
-
-        let user_stats = if matches!(options.mode, ScanMode::Full) {
-            db::songs::get_user_stats_by_source(&conn, "local", None).map_err(|e| e.to_string())?
+        let existing = db::songs::get_all_songs(&conn).map_err(|err| err.to_string())?;
+        let existing_paths: HashSet<_> = existing.iter().filter(|song| song.source_type == "local")
+            .map(|song| song.file_path.as_str()).collect();
+        let updated_count = songs.iter().filter(|song| existing_paths.contains(song.file_path.as_str())).count();
+        let remove_ids = if can_remove {
+            local_removals(&existing, &songs, &inventory, &options)
         } else {
-            Default::default()
+            Vec::new()
         };
-
-        // For full scan, clear local songs first
-        if matches!(options.mode, ScanMode::Full) {
-            db::songs::delete_songs_by_source(&conn, "local", None).map_err(|e| e.to_string())?;
-        }
-
-        // Save in batches
-        let mut total_saved = 0;
-        let mut added = 0usize;
-        let mut updated = 0usize;
-        for chunk in songs.chunks(batch_size) {
-            // 先分类再写入：existing_file_paths 是扫描开始前的快照，写入顺序无影响。
-            for song in chunk {
-                if existing_file_paths.contains(&song.file_path) {
-                    updated += 1;
-                } else {
-                    added += 1;
-                }
-            }
-            db::songs::save_songs(&mut conn, chunk, "local", None).map_err(|e| e.to_string())?;
-            total_saved += chunk.len();
-
+        let removed_count = db::songs::apply_local_scan(&mut conn, &songs, &remove_ids, options.batch_size, |processed| {
             emit_progress(
                 &app,
                 &ScanProgress {
                     phase: ScanPhase::Saving,
                     total: songs.len(),
-                    processed: total_saved,
+                    processed,
                     current_file: None,
                     skipped: skipped_count,
                     errors,
                 },
             );
-        }
-
-        if !user_stats.is_empty() {
-            db::songs::restore_user_stats(&mut conn, &user_stats).map_err(|e| e.to_string())?;
-        }
-
-        // Full 模式已先清空 local 曲库，existing_file_paths 为空 → 全部计入新增。
-        added_count = added;
-        updated_count = updated;
-    }
-
-    // Phase 5: Cleanup - remove songs whose files no longer exist
-    let removed_count;
-    {
-        let conn = db.0.lock().map_err(|e| e.to_string())?;
-
-        emit_progress(
-            &app,
-            &ScanProgress {
-                phase: ScanPhase::Cleanup,
-                total: 0,
-                processed: 0,
-                current_file: None,
-                skipped: skipped_count,
-                errors,
-            },
-        );
-
-        // Get all local songs from DB
-        let all_local_songs = db::songs::get_all_songs(&conn)
-            .map_err(|e| e.to_string())?
-            .into_iter()
-            .filter(|s| s.source_type == "local")
-            .collect::<Vec<_>>();
-
-        // Find songs whose files no longer exist
-        let missing_ids: Vec<String> = all_local_songs
-            .iter()
-            .filter(|s| !Path::new(&s.file_path).exists())
-            .map(|s| s.id.clone())
-            .collect();
-
-        removed_count = missing_ids.len();
-
-        // Delete missing songs
-        for id in &missing_ids {
-            conn.execute("DELETE FROM songs WHERE id = ?1", [id])
-                .map_err(|e| e.to_string())?;
-        }
-    }
-
-    // Get final count
-    let total_songs = {
-        let conn = db.0.lock().map_err(|e| e.to_string())?;
-        db::songs::get_song_count_by_source(&conn, "local").map_err(|e| e.to_string())? as usize
+        }).map_err(|err| err.to_string())?;
+        let total = db::songs::get_song_count_by_source(&conn, "local").map_err(|err| err.to_string())? as usize;
+        (songs.len() - updated_count, updated_count, removed_count, total)
     };
 
     let duration_ms = start_time.elapsed().as_millis() as u64;
@@ -457,6 +375,52 @@ pub async fn scan_local_to_db(
         stream_failures: Vec::new(),
         duration_ms,
     })
+}
+
+fn validate_local_roots(directories: &[String]) -> Result<(), String> {
+    if directories.is_empty() {
+        return Err("未配置可扫描的本地目录".into());
+    }
+    for directory in directories {
+        std::fs::read_dir(directory)
+            .map_err(|err| format!("无法访问音乐目录 {directory}: {err}"))?;
+    }
+    Ok(())
+}
+
+fn collect_local_audio_paths(directories: &[String]) -> Result<Vec<PathBuf>, String> {
+    validate_local_roots(directories)?;
+    let mut seen = HashSet::new();
+    let mut paths = Vec::new();
+    for directory in directories {
+        for entry in WalkDir::new(directory).follow_links(true) {
+            let entry = entry.map_err(|err| format!("音乐目录扫描未完成: {err}"))?;
+            if entry.file_type().is_file() && is_audio_file(entry.path()) && seen.insert(entry.path().to_path_buf()) {
+                paths.push(entry.into_path());
+            }
+        }
+    }
+    Ok(paths)
+}
+
+fn local_removals(
+    existing: &[db::songs::DbSong],
+    scanned: &[SongInput],
+    inventory: &HashSet<String>,
+    options: &LocalScanOptions,
+) -> Vec<String> {
+    let scanned_ids: HashSet<_> = scanned.iter().map(|song| song.id.as_str()).collect();
+    existing.iter().filter(|song| song.source_type == "local" && !scanned_ids.contains(song.id.as_str()))
+        .filter(|song| match options.mode {
+            ScanMode::Full => true,
+            ScanMode::Incremental => {
+                let path = Path::new(&song.file_path);
+                options.directories.iter().any(|directory| path.starts_with(directory))
+                    && !inventory.contains(&song.file_path)
+                    && matches!(path.try_exists(), Ok(false))
+            }
+        })
+        .map(|song| song.id.clone()).collect()
 }
 
 /// Scan stream servers to database
@@ -511,6 +475,7 @@ pub async fn scan_stream_to_db(
 
     let mut total_added = 0;
     let mut total_updated = 0;
+    let mut total_removed = 0;
     let mut total_errors = 0;
     let mut stream_failures = Vec::new();
 
@@ -536,11 +501,16 @@ pub async fn scan_stream_to_db(
         };
 
         // WebDAV / AList 的大库 BFS 可能跑几十分钟，中断后要能接着走：
-        // 这里建立本次扫描的断点句柄，实际读写由 webdav::scan_from 完成。
         let checkpoint = if config.is_webdav() || config.is_alist() {
-            app.path().app_cache_dir().ok().map(|root| {
-                crate::source::scan::checkpoint::begin(&root, &server.id)
-            })
+            let root = app.path().app_cache_dir().map_err(|e| e.to_string())?;
+            match crate::source::scan::checkpoint::begin(&root, &server.id) {
+                Some(checkpoint) => Some(checkpoint),
+                None => {
+                    total_errors += 1;
+                    stream_failures.push(format!("{}: 已有扫描任务正在运行", server.server_name));
+                    continue;
+                }
+            }
         } else {
             None
         };
@@ -587,13 +557,11 @@ pub async fn scan_stream_to_db(
             Some(&existing_modified),
             Some(progress_tx),
             options.read_tags.unwrap_or(false),
+            checkpoint.clone(),
         )
         .await {
             Ok(songs) => songs,
             Err(e) => {
-                // 失败时**保留断点文件**（下次可续），只解除进程级绑定，
-                // 免得其它一次性扫描误用这份进度。
-                crate::source::scan::checkpoint::clear();
                 total_errors += 1;
                 let failure = format!("{}: {}", server.server_name, e);
                 log::warn!("Failed to fetch songs from {}", failure);
@@ -601,40 +569,15 @@ pub async fn scan_stream_to_db(
                 continue;
             }
         };
-        // fetch 结束：解除绑定。断点文件先留着，等落库成功再删。
-        crate::source::scan::checkpoint::clear();
         // 扫描结束：结束进度转发任务
         progress_task.abort();
 
         // Preserve existing cached covers for this server.
-        // Stream songs are frequently delete-and-reinserted, so without this we would lose
-        // `cover_hash` references and end up re-downloading covers repeatedly.
         let existing_cover_hashes = {
             let conn = db.0.lock().map_err(|e| e.to_string())?;
             db::songs::get_cover_hashes_by_source(&conn, "stream", Some(&server.id))
                 .map_err(|e| e.to_string())?
         };
-
-        // Preserve existing user-owned state and created_at across delete-and-reinsert scans.
-        let existing_user_stats = {
-            let conn = db.0.lock().map_err(|e| e.to_string())?;
-            db::songs::get_user_stats_by_source(&conn, "stream", Some(&server.id))
-                .map_err(|e| e.to_string())?
-        };
-
-        // Preserve existing created_at so "date added" sorting stays stable across re-scans.
-        let existing_created_ats = {
-            let conn = db.0.lock().map_err(|e| e.to_string())?;
-            db::songs::get_created_ats_by_source(&conn, "stream", Some(&server.id))
-                .map_err(|e| e.to_string())?
-        };
-
-        // Clear old songs for this server
-        {
-            let conn = db.0.lock().map_err(|e| e.to_string())?;
-            db::songs::delete_songs_by_source(&conn, "stream", Some(&server.id))
-                .map_err(|e| e.to_string())?;
-        }
 
         // Convert to SongInput
         // Note: Stream songs don't cache covers locally, they use server URLs
@@ -643,12 +586,10 @@ pub async fn scan_stream_to_db(
             .map(|s| {
                 let id = format!("{}-{}", server.id, s.id);
                 // 增量同步：文件未变化时复用库内已有标签（WebDAV 探测被跳过）
-                let existing = existing_metadata.get(&id);
-                let use_existing = existing
-                    .map(|meta| meta.file_modified == s.file_modified)
-                    .unwrap_or(false);
-                let (title, artist, album, duration) = if use_existing {
-                    let meta = existing.expect("checked above");
+                let existing = existing_metadata
+                    .get(&id)
+                    .filter(|meta| same_file_revision(meta.file_modified, s.file_modified));
+                let (title, artist, album, duration) = if let Some(meta) = existing {
                     (
                         meta.title.clone(),
                         meta.artist.clone(),
@@ -691,9 +632,7 @@ pub async fn scan_stream_to_db(
                     bitrate: s.bitrate,
                     channels: s.channels,
                     lyrics: None,
-                    created_at: s
-                        .created_at
-                        .or(existing_created_ats.get(&id).copied()),
+                    created_at: s.created_at,
                 }
             })
             .collect();
@@ -708,11 +647,13 @@ pub async fn scan_stream_to_db(
         // Save to database
         {
             let mut conn = db.0.lock().map_err(|e| e.to_string())?;
-            db::songs::save_songs(&mut conn, &song_inputs, "stream", Some(&server.id))
-                .map_err(|e| e.to_string())?;
-            if !existing_user_stats.is_empty() {
-                db::songs::restore_user_stats(&mut conn, &existing_user_stats)
-                    .map_err(|e| e.to_string())?;
+            match db::songs::sync_stream_songs(&mut conn, &server.id, &song_inputs) {
+                Ok(removed) => total_removed += removed,
+                Err(e) => {
+                    total_errors += 1;
+                    stream_failures.push(format!("{}: 曲库写入失败: {e}", server.server_name));
+                    continue;
+                }
             }
             total_added += added_in_batch;
             total_updated += updated_in_batch;
@@ -784,10 +725,38 @@ pub async fn scan_stream_to_db(
         total_songs,
         added: total_added,
         updated: total_updated,
-        removed: 0,
+        removed: total_removed,
         skipped: 0,
         errors: total_errors,
         stream_failures,
         duration_ms,
     })
+}
+
+fn same_file_revision(previous: Option<i64>, current: Option<i64>) -> bool {
+    previous.is_some() && previous == current
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{collect_local_audio_paths, same_file_revision};
+
+    #[test]
+    fn a_missing_scan_root_does_not_produce_an_empty_inventory() {
+        let directory = std::env::temp_dir().join(format!("bayin-local-scan-{:032x}", rand::random::<u128>()));
+        std::fs::create_dir(&directory).unwrap();
+        let root = directory.to_string_lossy().into_owned();
+        assert!(collect_local_audio_paths(&[root.clone()]).unwrap().is_empty());
+        let missing = directory.join("not-mounted").to_string_lossy().into_owned();
+        assert!(collect_local_audio_paths(&[root, missing]).is_err());
+        std::fs::remove_dir(directory).unwrap();
+    }
+
+    #[test]
+    fn unknown_mtime_does_not_suppress_updated_metadata() {
+        assert!(!same_file_revision(None, None));
+        assert!(!same_file_revision(Some(1), None));
+        assert!(!same_file_revision(Some(1), Some(2)));
+        assert!(same_file_revision(Some(1), Some(1)));
+    }
 }

@@ -400,9 +400,67 @@ pub fn save_songs(
     server_id: Option<&str>,
 ) -> Result<usize> {
     let tx = conn.transaction()?;
+    let saved = upsert_songs(&tx, songs, source_type, server_id)?;
+    tx.commit()?;
+    Ok(saved)
+}
 
+pub fn apply_local_scan(
+    conn: &mut Connection,
+    songs: &[SongInput],
+    remove_ids: &[String],
+    batch_size: usize,
+    mut on_saved: impl FnMut(usize),
+) -> Result<usize> {
+    let tx = conn.transaction()?;
+    let mut removed = 0;
     {
-        let mut stmt = tx.prepare(
+        let mut delete = tx.prepare("DELETE FROM songs WHERE source_type = 'local' AND id = ?1")?;
+        for id in remove_ids {
+            removed += delete.execute([id])?;
+        }
+    }
+    let mut saved = 0;
+    for chunk in songs.chunks(batch_size.max(1)) {
+        saved += upsert_songs(&tx, chunk, "local", None)?;
+        on_saved(saved);
+    }
+    tx.commit()?;
+    Ok(removed)
+}
+
+/// Apply a complete remote inventory, preserving user state on surviving rows.
+pub fn sync_stream_songs(
+    conn: &mut Connection,
+    server_id: &str,
+    songs: &[SongInput],
+) -> Result<usize> {
+    let tx = conn.transaction()?;
+    tx.execute("CREATE TEMP TABLE scanned_stream_ids (id TEXT PRIMARY KEY)", [])?;
+    {
+        let mut insert = tx.prepare("INSERT OR IGNORE INTO scanned_stream_ids (id) VALUES (?1)")?;
+        for song in songs {
+            insert.execute([&song.id])?;
+        }
+    }
+    let removed = tx.execute(
+        "DELETE FROM songs WHERE source_type = 'stream' AND server_id = ?1
+         AND NOT EXISTS (SELECT 1 FROM scanned_stream_ids WHERE scanned_stream_ids.id = songs.id)",
+        [server_id],
+    )?;
+    upsert_songs(&tx, songs, "stream", Some(server_id))?;
+    tx.execute("DROP TABLE scanned_stream_ids", [])?;
+    tx.commit()?;
+    Ok(removed)
+}
+
+fn upsert_songs(
+    conn: &Connection,
+    songs: &[SongInput],
+    source_type: &str,
+    server_id: Option<&str>,
+) -> Result<usize> {
+    let mut stmt = conn.prepare(
             "INSERT INTO songs
              (id, title, artist, album, duration, file_path, file_size,
               is_hr, is_sq, cover_hash, source_type, server_id, server_song_id,
@@ -434,37 +492,34 @@ pub fn save_songs(
               channels = excluded.channels,
               updated_at = excluded.updated_at"
             // 注意：lyrics 不在 DO UPDATE 列表里，重新扫描时保留已缓存的歌词
-        )?;
+    )?;
 
-        for song in songs {
-            stmt.execute(params![
-                song.id,
-                song.title,
-                song.artist,
-                song.album,
-                song.duration,
-                song.file_path,
-                song.file_size,
-                song.is_hr.map(|v| if v { 1 } else { 0 }),
-                song.is_sq.map(|v| if v { 1 } else { 0 }),
-                song.cover_hash,
-                source_type,
-                server_id,
-                song.server_song_id,
-                song.stream_info,
-                song.file_modified,
-                song.format,
-                song.bit_depth,
-                song.sample_rate,
-                song.bitrate,
-                song.channels,
-                song.lyrics,
-                song.created_at,
-            ])?;
-        }
+    for song in songs {
+        stmt.execute(params![
+            song.id,
+            song.title,
+            song.artist,
+            song.album,
+            song.duration,
+            song.file_path,
+            song.file_size,
+            song.is_hr.map(|value| if value { 1 } else { 0 }),
+            song.is_sq.map(|value| if value { 1 } else { 0 }),
+            song.cover_hash,
+            source_type,
+            server_id,
+            song.server_song_id,
+            song.stream_info,
+            song.file_modified,
+            song.format,
+            song.bit_depth,
+            song.sample_rate,
+            song.bitrate,
+            song.channels,
+            song.lyrics,
+            song.created_at,
+        ])?;
     }
-
-    tx.commit()?;
     Ok(songs.len())
 }
 
@@ -889,4 +944,64 @@ pub fn update_song_cover_hash(conn: &Connection, song_id: &str, cover_hash: &str
         "UPDATE songs SET cover_hash = ?1, updated_at = strftime('%s','now') WHERE id = ?2",
         params![cover_hash, song_id],
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn song(id: &str, title: &str) -> SongInput {
+        serde_json::from_value(serde_json::json!({
+            "id": id, "title": title, "artist": "Artist", "album": "Album", "duration": 1,
+            "filePath": "", "createdAt": 100
+        })).unwrap()
+    }
+
+    #[test]
+    fn local_scan_rolls_back_removals_and_all_batches_on_failure() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        crate::db::init_db(&conn).unwrap();
+        save_songs(&mut conn, &[song("keep", "old"), song("remove", "old")], "local", None).unwrap();
+        set_song_liked(&conn, "keep", true).unwrap();
+        conn.execute_batch(
+            "CREATE TRIGGER reject_local_song BEFORE INSERT ON songs WHEN NEW.id = 'bad'
+             BEGIN SELECT RAISE(ABORT, 'test write failure'); END;"
+        ).unwrap();
+
+        let remove_ids = ["remove".to_string()];
+        assert!(apply_local_scan(&mut conn, &[song("keep", "new"), song("bad", "bad")], &remove_ids, 1, |_| {}).is_err());
+        assert_eq!(get_song_count(&conn).unwrap(), 2);
+        assert_eq!(get_liked_songs(&conn, 10).unwrap()[0].title, "old");
+
+        assert_eq!(apply_local_scan(&mut conn, &[song("keep", "new")], &remove_ids, 0, |_| {}).unwrap(), 1);
+        assert_eq!(get_liked_songs(&conn, 10).unwrap()[0].title, "new");
+    }
+
+    #[test]
+    fn complete_sync_is_atomic_and_preserves_user_state() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        crate::db::init_db(&conn).unwrap();
+        sync_stream_songs(&mut conn, "server", &[song("keep", "old"), song("gone", "gone")]).unwrap();
+        sync_stream_songs(&mut conn, "other", &[song("other-song", "other")]).unwrap();
+        set_song_liked(&conn, "keep", true).unwrap();
+        record_play(&conn, "keep").unwrap();
+        conn.execute_batch(
+            "CREATE TRIGGER reject_track BEFORE INSERT ON songs WHEN NEW.id = 'bad'
+             BEGIN SELECT RAISE(ABORT, 'test write failure'); END;"
+        ).unwrap();
+        assert!(sync_stream_songs(&mut conn, "server", &[song("keep", "new"), song("bad", "bad")]).is_err());
+        let songs = get_stream_metadata_by_source(&conn, "stream", Some("server")).unwrap();
+        assert_eq!(songs["keep"].title, "old");
+        assert!(songs.contains_key("gone"));
+
+        let mut updated = song("keep", "new");
+        updated.created_at = Some(200);
+        assert_eq!(sync_stream_songs(&mut conn, "server", &[updated]).unwrap(), 1);
+        let favorites = get_liked_songs(&conn, 10).unwrap();
+        assert_eq!(favorites[0].title, "new");
+        assert_eq!(favorites[0].play_count, 1);
+        assert_eq!(favorites[0].created_at, 100);
+        assert_eq!(sync_stream_songs(&mut conn, "server", &[]).unwrap(), 1);
+        assert_eq!(get_song_count(&conn).unwrap(), 1);
+    }
 }

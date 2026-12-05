@@ -73,23 +73,25 @@ pub async fn authenticate(config: &StreamServerConfig) -> Result<(String, String
 
 /// 测试连接
 pub async fn test_connection(config: &StreamServerConfig) -> ConnectionTestResult {
-    // 先认证
-    let (token, _user_id) = match authenticate(config).await {
-        Ok(v) => v,
-        Err(e) => {
+    let client = match build_client_for(&base_url(config)) {
+        Ok(client) => client,
+        Err(message) => return ConnectionTestResult { success: false, message, server_version: None },
+    };
+    if config.access_token.as_deref().is_some_and(|token| !token.is_empty()) {
+        let mut request = client.get(format!("{}/Users/Me", base_url(config)));
+        for (name, value) in build_auth_header(config) {
+            request = request.header(name, value);
+        }
+        if let Err(err) = request.send().await.and_then(|response| response.error_for_status()) {
             return ConnectionTestResult {
                 success: false,
-                message: e,
+                message: format!("认证失败: {}", err.without_url()),
                 server_version: None,
-            }
+            };
         }
-    };
-
-    // 获取系统信息
-    let client = match build_client_for(&base_url(config)) {
-        Ok(c) => c,
-        Err(e) => return ConnectionTestResult { success: false, message: e, server_version: None },
-    };
+    } else if let Err(message) = authenticate(config).await {
+        return ConnectionTestResult { success: false, message, server_version: None };
+    }
     let url = format!("{}/System/Info/Public", base_url(config));
 
     match client.get(&url).send().await {
@@ -103,7 +105,7 @@ pub async fn test_connection(config: &StreamServerConfig) -> ConnectionTestResul
             } else {
                 ConnectionTestResult {
                     success: true,
-                    message: format!("连接成功 (token: {}...)", &token[..8.min(token.len())]),
+                    message: "连接成功".to_string(),
                     server_version: None,
                 }
             }

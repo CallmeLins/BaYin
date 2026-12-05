@@ -3,6 +3,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread;
 use symphonia::core::io::MediaSource;
 use log::error;
+use crate::source::cache::StreamRevision;
 
 const PRE_BUFFER: usize = 128 * 1024; // 128 KB pre-buffer before playback starts
 const READ_CHUNK: usize = 64 * 1024; // 64 KB per network read
@@ -34,6 +35,32 @@ fn content_range_total(headers: &reqwest::header::HeaderMap) -> Option<u64> {
         return None;
     }
     total.parse().ok()
+}
+
+fn resource_id(url: &str) -> String {
+    use sha2::{Digest, Sha256};
+    format!("{:x}", Sha256::digest(url.as_bytes()))
+}
+
+fn response_revision(response: &reqwest::blocking::Response) -> Option<StreamRevision> {
+    let etag = response.headers().get(reqwest::header::ETAG)?.to_str().ok()?;
+    let opaque = etag.strip_prefix('"')?.strip_suffix('"')?;
+    if opaque.contains('"') {
+        return None;
+    }
+    Some(StreamRevision {
+        etag: etag.to_owned(),
+        resource: resource_id(response.url().as_str()),
+    })
+}
+
+fn range_start(headers: &reqwest::header::HeaderMap) -> Option<u64> {
+    let value = headers.get(reqwest::header::CONTENT_RANGE)?.to_str().ok()?;
+    let (span, total) = value.strip_prefix("bytes ")?.split_once('/')?;
+    let (start, end) = span.split_once('-')?;
+    let start = start.parse::<u64>().ok()?;
+    let end = end.parse::<u64>().ok()?;
+    (start <= end && (total == "*" || end < total.parse::<u64>().ok()?)).then_some(start)
 }
 
 /// Shared state between the download thread and the reader.
@@ -119,6 +146,7 @@ pub struct HttpStreamSource {
     _download_thread: Option<thread::JoinHandle<()>>,
     /// 可选 Range 稀疏缓存身份 (server_id, song_id)。有值时下载字节写透到进程级缓存。
     cache_key: Option<(String, String)>,
+    revision: Option<StreamRevision>,
 }
 
 /// Create a temp cache file and return (write_handle, read_handle, path).
@@ -158,9 +186,7 @@ impl HttpStreamSource {
         headers: Option<&[(String, String)]>,
         cache: Option<&(String, String)>,
     ) -> Result<Self, String> {
-        let mut builder = reqwest::blocking::Client::builder()
-            .connect_timeout(std::time::Duration::from_secs(10))
-            .timeout(std::time::Duration::from_secs(30));
+        let mut builder = crate::utils::http::blocking_client_builder_for(url);
         if let Some(h) = headers {
             if !h.is_empty() {
                 let mut map = reqwest::header::HeaderMap::new();
@@ -180,10 +206,10 @@ impl HttpStreamSource {
         // 先看磁盘上有没有「从 0 起连续」的缓存前缀（A5 读取侧）。
         // 有就直接拿它当本地数据源，只为剩余部分发一次 Range，而不是整首重下。
         if let Some((sid, uid)) = cache {
-            if let Some((file, prefix)) = crate::source::cache::range_cache_prefix_file(sid, uid) {
+            if let Some((file, prefix, revision)) = crate::source::cache::range_cache_prefix_file(sid, uid) {
                 // 前缀连预缓冲都盖不住就没必要费这次探测。
                 if prefix >= PRE_BUFFER as u64 {
-                    if let Some(result) = Self::open_from_cached_prefix(url, &client, file, prefix, cache) {
+                    if let Some(result) = Self::open_from_cached_prefix(url, &client, file, prefix, cache, revision) {
                         return result;
                     }
                 }
@@ -196,7 +222,7 @@ impl HttpStreamSource {
             .map_err(|e| format!("HTTP request failed: {}", e))?;
 
         let status = resp.status().as_u16();
-        if status != 200 && status != 206 {
+        if status != 200 && !(status == 206 && range_start(resp.headers()) == Some(0)) {
             log::warn!(
                 "[HttpStream] 打开 {} 失败，状态码 {}",
                 url.chars().take(120).collect::<String>(),
@@ -205,12 +231,13 @@ impl HttpStreamSource {
             return Err(format!("HTTP request failed with status {}", status));
         }
 
-        let content_length = resp
+        let revision = response_revision(&resp);
+        let content_length = content_range_total(resp.headers()).unwrap_or_else(|| resp
             .headers()
             .get("content-length")
             .and_then(|v| v.to_str().ok())
             .and_then(|v| v.parse::<u64>().ok())
-            .unwrap_or(0);
+            .unwrap_or(0));
 
         let (write_handle, read_handle, cache_path) = create_temp_cache_file()?;
 
@@ -253,6 +280,7 @@ impl HttpStreamSource {
             content_length,
             _download_thread: Some(handle),
             cache_key: cache.cloned(),
+            revision,
         })
     }
 
@@ -268,6 +296,7 @@ impl HttpStreamSource {
         cache_key: Option<(String, String)>,
         start_offset: u64,
     ) -> thread::JoinHandle<()> {
+        let cache_identity = cache_key.zip(response_revision(&resp));
         thread::Builder::new()
             .name("http-stream-dl".into())
             .spawn(move || {
@@ -303,12 +332,13 @@ impl HttpStreamSource {
                             }
 
                             // 写透到进程级 Range 稀疏缓存（A5，尽力而为、失败静默）。
-                            if let Some((ref sid, ref uid)) = cache_key {
+                            if let Some(((ref sid, ref uid), ref revision)) = cache_identity {
                                 crate::source::cache::range_cache_write(
                                     sid,
                                     uid,
                                     abs_offset,
                                     &tmp[..n],
+                                    revision,
                                 );
                             }
                             abs_offset += n as u64;
@@ -316,6 +346,10 @@ impl HttpStreamSource {
                             let mut buf = safe_lock(&shared.0, "shared_buffer");
                             if buf.abort {
                                 return;
+                            }
+                            if buf.data_start + buf.data.len() as u64 != buf.downloaded_end {
+                                buf.data_start = buf.downloaded_end;
+                                buf.data.clear();
                             }
                             buf.data.extend_from_slice(&tmp[..n]);
                             buf.downloaded_end += n as u64;
@@ -350,18 +384,18 @@ impl HttpStreamSource {
     /// - `Some(Ok)`：已建立可播放的源——整首都在本地时连下载线程都不启动；
     /// - `Some(Err)`：确定性的失败（临时文件创建失败等）。
     ///
-    /// 覆盖率用一次 `Range: bytes={prefix}-` 探出来：`416` 表示前缀已到文件末尾，
-    /// `206` 表示还剩一段，其它状态说明这个服务器不吃 Range，别勉强。
     fn open_from_cached_prefix(
         url: &str,
         client: &reqwest::blocking::Client,
         cached: std::fs::File,
         prefix: u64,
         cache_key: Option<&(String, String)>,
+        revision: StreamRevision,
     ) -> Option<Result<Self, String>> {
         let resp = match client
             .get(url)
             .header("Range", format!("bytes={}-", prefix))
+            .header(reqwest::header::IF_RANGE, &revision.etag)
             .send()
         {
             Ok(r) => r,
@@ -369,6 +403,9 @@ impl HttpStreamSource {
             Err(_) => return None,
         };
 
+        if response_revision(&resp).as_ref() != Some(&revision) {
+            return None;
+        }
         let status = resp.status().as_u16();
         let total = content_range_total(resp.headers());
         let remaining = resp
@@ -378,8 +415,11 @@ impl HttpStreamSource {
             .and_then(|v| v.parse::<u64>().ok())
             .unwrap_or(0);
 
-        // 416，或 206 且总长恰好等于前缀：整首都已经在本地了。
-        if status == 416 || (status == 206 && total == Some(prefix)) {
+        if status == 416 && resp.headers().get(reqwest::header::CONTENT_RANGE)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.strip_prefix("bytes */"))
+            .and_then(|value| value.parse::<u64>().ok()) == Some(prefix)
+        {
             let shared = Arc::new((
                 Mutex::new(StreamBuffer {
                     data: Vec::with_capacity(512 * 1024),
@@ -404,10 +444,11 @@ impl HttpStreamSource {
                 content_length: prefix,
                 _download_thread: None,
                 cache_key: cache_key.cloned(),
+                revision: Some(revision),
             }));
         }
 
-        if status != 206 {
+        if status != 206 || range_start(resp.headers()) != Some(prefix) {
             return None;
         }
 
@@ -419,11 +460,12 @@ impl HttpStreamSource {
         {
             use std::io::{copy, Seek, SeekFrom};
             let mut src = cached;
-            if src.seek(SeekFrom::Start(0)).is_err() {
-                return None;
-            }
-            // 拷贝完游标正好停在 prefix，后续 write_all 无缝接上。
-            if copy(&mut src.take(prefix), &mut write_handle).is_err() {
+            let copied = src.seek(SeekFrom::Start(0))
+                .and_then(|_| copy(&mut src.take(prefix), &mut write_handle));
+            if !matches!(copied, Ok(bytes) if bytes == prefix) {
+                drop(write_handle);
+                drop(read_handle);
+                let _ = std::fs::remove_file(&cache_path);
                 return None;
             }
         }
@@ -431,7 +473,7 @@ impl HttpStreamSource {
         let shared = Arc::new((
             Mutex::new(StreamBuffer {
                 data: Vec::with_capacity(512 * 1024),
-                data_start: 0,
+                data_start: prefix,
                 segment_start: 0,
                 downloaded_end: prefix,
                 cache_file: Some(read_handle),
@@ -470,6 +512,7 @@ impl HttpStreamSource {
             content_length: total.unwrap_or(prefix.saturating_add(remaining)),
             _download_thread: Some(handle),
             cache_key: cache_key.cloned(),
+            revision: Some(revision),
         }))
     }
 
@@ -521,7 +564,7 @@ impl HttpStreamSource {
                     downloaded_end: old_downloaded_end,
                     cache_file: Some(read_file),
                     cache_path: Some(path.clone()),
-                    done: old_done && offset >= old_downloaded_end,
+                    done: old_done,
                     error: None,
                     abort: false,
                 }),
@@ -535,36 +578,27 @@ impl HttpStreamSource {
             }
 
             // Resume download from where we left off (if we haven't finished)
-            let handle = if !old_done && old_downloaded_end < self.content_length.max(old_downloaded_end + 1) {
-                let resp = self
-                    .client
-                    .get(&self.url)
-                    .header("Range", format!("bytes={}-", old_downloaded_end))
-                    .send()
-                    .map_err(|e| {
-                        io::Error::new(io::ErrorKind::Other, format!("Range request failed: {}", e))
-                    })?;
+            let handle = if !old_done && (self.content_length == 0 || old_downloaded_end < self.content_length) {
+                let resp = self.request_range(old_downloaded_end)?;
 
                 let status = resp.status().as_u16();
-                if status != 206 && status != 200 {
-                    let mut buf = safe_lock(&shared.0, "shared_buffer");
-                    buf.done = true;
-                    None
+                if status != 206 || range_start(resp.headers()) != Some(old_downloaded_end) {
+                    return Err(io::Error::other("Invalid response to audio resume request"));
                 } else {
                     let append_file = std::fs::OpenOptions::new()
                         .append(true)
                         .open(&path)
-                        .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("Failed to open cache for append: {}", e)))
-                        .ok();
+                        .map_err(|err| io::Error::other(format!("Failed to open cache for append: {err}")))?;
                     Some(Self::spawn_download(
                         shared.clone(),
                         resp,
-                        append_file,
+                        Some(append_file),
                         self.cache_key.clone(),
                         old_downloaded_end,
                     ))
                 }
             } else {
+                safe_lock(&shared.0, "stream_buffer").done = true;
                 None
             };
 
@@ -574,17 +608,10 @@ impl HttpStreamSource {
         }
 
         // Can't reuse cache — make fresh Range request
-        let resp = self
-            .client
-            .get(&self.url)
-            .header("Range", format!("bytes={}-", offset))
-            .send()
-            .map_err(|e| {
-                io::Error::new(io::ErrorKind::Other, format!("Range request failed: {}", e))
-            })?;
+        let resp = self.request_range(offset)?;
 
         let status = resp.status().as_u16();
-        if status != 206 && status != 200 {
+        if status != 200 && !(status == 206 && range_start(resp.headers()) == Some(offset)) {
             return Err(io::Error::new(
                 io::ErrorKind::Other,
                 format!("Range request returned status {}", status),
@@ -634,6 +661,20 @@ impl HttpStreamSource {
         self.buf = shared;
         self._download_thread = Some(handle);
         Ok(())
+    }
+
+    fn request_range(&self, offset: u64) -> io::Result<reqwest::blocking::Response> {
+        let mut request = self.client.get(&self.url).header("Range", format!("bytes={offset}-"));
+        if let Some(revision) = &self.revision {
+            request = request.header(reqwest::header::IF_MATCH, &revision.etag);
+        }
+        let response = request.send().map_err(io::Error::other)?;
+        if let Some(revision) = &self.revision {
+            if response_revision(&response).as_ref() != Some(revision) {
+                return Err(io::Error::other("Audio changed during playback"));
+            }
+        }
+        Ok(response)
     }
 
     /// Reposition the in-memory window from the disk cache (no HTTP request).
@@ -802,7 +843,7 @@ impl MediaSource for HttpStreamSource {
 
 #[cfg(test)]
 mod tests {
-    use super::content_range_total;
+    use super::*;
     use reqwest::header::{HeaderMap, HeaderValue};
 
     fn headers_with(range: &'static str) -> HeaderMap {
@@ -832,5 +873,46 @@ mod tests {
     #[test]
     fn malformed_total_is_none() {
         assert_eq!(content_range_total(&headers_with("garbage")), None);
+    }
+
+    #[test]
+    fn resumes_only_matching_ranges_and_reads_the_prefix_first() {
+        for (status, tag, span, expected) in [
+            ("206 Partial Content", "old", "bytes 6-9/10", Some(b"prefixtail".as_slice())),
+            ("206 Partial Content", "new", "bytes 6-9/10", None),
+            ("206 Partial Content", "old", "bytes 5-8/10", None),
+            ("416 Range Not Satisfiable", "old", "bytes */5", None),
+            ("416 Range Not Satisfiable", "old", "bytes */6", Some(b"prefix".as_slice())),
+        ] {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let url = format!("http://{}/track", listener.local_addr().unwrap());
+            let server = thread::spawn(move || {
+                use std::io::BufRead;
+                let (mut socket, _) = listener.accept().unwrap();
+                let request: Vec<_> = io::BufReader::new(&mut socket).lines()
+                    .map(Result::unwrap).take_while(|line| !line.is_empty()).collect();
+                assert!(request.iter().any(|line| line.eq_ignore_ascii_case("range: bytes=6-")));
+                assert!(request.iter().any(|line| line.eq_ignore_ascii_case("if-range: \"old\"")));
+                let body = if status.starts_with("206") { "tail" } else { "" };
+                write!(socket, "HTTP/1.1 {status}\r\nETag: \"{tag}\"\r\nContent-Range: {span}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+            });
+            let (mut writer, reader, path) = create_temp_cache_file().unwrap();
+            writer.write_all(b"prefix").unwrap();
+            drop(writer);
+            let revision = StreamRevision { etag: "\"old\"".into(), resource: resource_id(&url) };
+            let result = HttpStreamSource::open_from_cached_prefix(
+                &url, &reqwest::blocking::Client::new(), reader, 6, None, revision,
+            );
+            match expected {
+                Some(expected) => {
+                    let mut bytes = Vec::new();
+                    result.unwrap().unwrap().read_to_end(&mut bytes).unwrap();
+                    assert_eq!(bytes, expected);
+                }
+                None => assert!(result.is_none()),
+            }
+            server.join().unwrap();
+            std::fs::remove_file(path).unwrap();
+        }
     }
 }

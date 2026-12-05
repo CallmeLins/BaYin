@@ -1,6 +1,6 @@
 //! Stream server configuration database operations
 
-use rusqlite::{params, Connection, Result};
+use rusqlite::{params, Connection, OptionalExtension, Result};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -18,6 +18,8 @@ pub struct DbStreamServer {
     pub server_url: String,
     pub username: String,
     pub password: String,
+    pub has_stored_password: bool,
+    pub has_stored_access_token: bool,
     pub legacy_auth: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub music_folder_id: Option<String>,
@@ -105,35 +107,86 @@ fn normalize_server_type(server_type: &str) -> String {
 
 /// Save or update a stream server configuration
 /// Returns the server ID
-pub fn save_stream_server(conn: &Connection, input: &StreamServerInput) -> Result<String> {
+pub fn save_stream_server(
+    conn: &Connection,
+    store: &dyn CredentialStore,
+    input: &StreamServerInput,
+) -> std::result::Result<String, String> {
     let id = generate_server_id(&input.server_url, &input.username);
     let normalized_server_type = normalize_server_type(&input.server_type);
+    let (old_password_ref, old_token_ref): (Option<String>, Option<String>) = conn
+        .query_row(
+            "SELECT credential_ref, oauth_ref FROM stream_servers WHERE id = ?1 AND server_type = ?2",
+            params![id, normalized_server_type],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()
+        .map_err(|err| err.to_string())?
+        .unwrap_or_default();
+    let mut staged = Vec::new();
+    let result = (|| {
+        let mut stage = |field: &str, previous: &Option<String>, secret: Option<&str>| {
+            let Some(secret) = secret.filter(|secret| !secret.is_empty() && previous.is_some()) else {
+                return Ok::<_, String>(previous.clone());
+            };
+            let key = format!("cred:{id}:{field}:{:032x}", rand::random::<u128>());
+            staged.push(key.clone());
+            store.set("bayin", &key, secret)?;
+            Ok(Some(key))
+        };
+        let password_ref = stage("password", &old_password_ref, Some(&input.password))?;
+        let token_ref = stage("access_token", &old_token_ref, input.access_token.as_deref())?;
 
-    conn.execute(
-        "INSERT OR REPLACE INTO stream_servers
+        conn.execute(
+        "INSERT INTO stream_servers
          (id, server_type, server_name, server_url, username, password,
-          access_token, user_id, legacy_auth, music_folder_id, base_path, enabled, created_at)
+          access_token, user_id, legacy_auth, music_folder_id, base_path, enabled, created_at,
+          credential_ref, oauth_ref)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8,
                  COALESCE(?9, (SELECT legacy_auth FROM stream_servers WHERE id = ?1), 0),
                  COALESCE(?10, (SELECT music_folder_id FROM stream_servers WHERE id = ?1), NULL),
                  COALESCE(?11, (SELECT base_path FROM stream_servers WHERE id = ?1), NULL),
                  COALESCE(?12, (SELECT enabled FROM stream_servers WHERE id = ?1), 1),
-                 COALESCE((SELECT created_at FROM stream_servers WHERE id = ?1), strftime('%s','now')))",
+                 strftime('%s','now'), ?13, ?14)
+         ON CONFLICT(id) DO UPDATE SET server_type = excluded.server_type,
+          server_name = excluded.server_name, server_url = excluded.server_url,
+          username = excluded.username, password = excluded.password, access_token = excluded.access_token,
+          user_id = excluded.user_id, legacy_auth = excluded.legacy_auth,
+          music_folder_id = excluded.music_folder_id, base_path = excluded.base_path,
+          enabled = excluded.enabled, credential_ref = excluded.credential_ref, oauth_ref = excluded.oauth_ref",
         params![
             id,
             normalized_server_type,
             input.server_name,
             input.server_url,
             input.username,
-            input.password,
-            input.access_token,
+            if password_ref.is_some() { "" } else { input.password.as_str() },
+            if token_ref.is_some() { None } else { input.access_token.as_deref() },
             input.user_id,
             input.legacy_auth.map(|legacy_auth| if legacy_auth { 1 } else { 0 }),
             input.music_folder_id,
             input.base_path,
             input.enabled.map(|enabled| if enabled { 1 } else { 0 }),
+            password_ref,
+            token_ref,
         ],
-    )?;
+    ).map_err(|err| err.to_string())?;
+        Ok::<_, String>((password_ref, token_ref))
+    })();
+    let (password_ref, token_ref) = match result {
+        Ok(refs) => refs,
+        Err(err) => {
+            for key in staged {
+                let _ = store.delete("bayin", &key);
+            }
+            return Err(err);
+        }
+    };
+    for (previous, current) in [(old_password_ref, password_ref), (old_token_ref, token_ref)] {
+        if let Some(previous) = previous.filter(|key| Some(key) != current.as_ref()) {
+            let _ = store.delete("bayin", &previous);
+        }
+    }
 
     Ok(id)
 }
@@ -142,7 +195,8 @@ pub fn save_stream_server(conn: &Connection, input: &StreamServerInput) -> Resul
 pub fn get_stream_servers(conn: &Connection) -> Result<Vec<DbStreamServer>> {
     let mut stmt = conn.prepare(
         "SELECT id, server_type, server_name, server_url, username, password,
-                access_token, user_id, legacy_auth, music_folder_id, base_path, enabled, created_at
+                access_token, user_id, legacy_auth, music_folder_id, base_path, enabled, created_at,
+                credential_ref IS NOT NULL, oauth_ref IS NOT NULL
          FROM stream_servers
          ORDER BY created_at",
     )?;
@@ -156,6 +210,8 @@ pub fn get_stream_servers(conn: &Connection) -> Result<Vec<DbStreamServer>> {
                 server_url: row.get(3)?,
                 username: row.get(4)?,
                 password: row.get(5)?,
+                has_stored_password: row.get(13)?,
+                has_stored_access_token: row.get(14)?,
                 access_token: row.get(6)?,
                 user_id: row.get(7)?,
                 legacy_auth: row.get::<_, i32>(8)? != 0,
@@ -179,7 +235,8 @@ pub fn get_stream_servers(conn: &Connection) -> Result<Vec<DbStreamServer>> {
 pub fn get_stream_server_by_id(conn: &Connection, server_id: &str) -> Result<Option<DbStreamServer>> {
     let mut stmt = conn.prepare(
         "SELECT id, server_type, server_name, server_url, username, password,
-                access_token, user_id, legacy_auth, music_folder_id, base_path, enabled, created_at
+                access_token, user_id, legacy_auth, music_folder_id, base_path, enabled, created_at,
+                credential_ref IS NOT NULL, oauth_ref IS NOT NULL
          FROM stream_servers
          WHERE id = ?1
          LIMIT 1",
@@ -193,6 +250,8 @@ pub fn get_stream_server_by_id(conn: &Connection, server_id: &str) -> Result<Opt
             server_url: row.get(3)?,
             username: row.get(4)?,
             password: row.get(5)?,
+            has_stored_password: row.get(13)?,
+            has_stored_access_token: row.get(14)?,
             access_token: row.get(6)?,
             user_id: row.get(7)?,
             legacy_auth: row.get::<_, i32>(8)? != 0,
@@ -233,12 +292,10 @@ pub fn load_resolved_stream_config(
             "SELECT credential_ref, oauth_ref FROM stream_servers WHERE id = ?1",
             [server_id],
             |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .unwrap_or((None, None));
+        )?;
 
     let (password, access_token) = resolve_credential_pair(
         store,
-        &server.id,
         &server.password,
         credential_ref.as_deref(),
         server.access_token.clone(),
@@ -253,6 +310,26 @@ pub fn load_resolved_stream_config(
     config.password = password;
     config.access_token = access_token;
     Ok(Some(config))
+}
+
+pub fn fill_saved_credentials(
+    config: &mut StreamServerConfig,
+    saved: StreamServerConfig,
+) -> std::result::Result<(), String> {
+    if config.server_url != saved.server_url
+        || config.username != saved.username
+        || normalize_server_type(config.server_type.as_str()) != normalize_server_type(saved.server_type.as_str())
+    {
+        return Err("已保存凭据仅适用于原服务器地址、账号和协议".into());
+    }
+    if config.password.is_empty() {
+        config.password = saved.password;
+    }
+    if config.access_token.as_deref().is_none_or(str::is_empty) {
+        config.access_token = saved.access_token;
+        config.user_id = saved.user_id;
+    }
+    Ok(())
 }
 
 /// Delete a stream server and all associated songs
@@ -424,6 +501,49 @@ mod tests {
             .unwrap()
             .expect("server exists");
         assert_eq!(config.password, "plainpw");
+    }
+
+    #[test]
+    fn editing_migrated_server_updates_secrets_without_restoring_plaintext() {
+        let store = tmp_store();
+        let conn = db_with_server();
+        let mut input: StreamServerInput = serde_json::from_value(serde_json::json!({
+            "serverType": "subsonic", "serverName": "Test", "serverUrl": "http://test",
+            "username": "listener", "password": "initial", "accessToken": "initial-token"
+        })).unwrap();
+        let id = save_stream_server(&conn, &store, &input).unwrap();
+        crate::db::creds_migrate::migrate_stream_server_credentials(&conn, &store).unwrap();
+        input.password = "replacement".into();
+        input.access_token = Some("replacement-token".into());
+        conn.execute_batch("CREATE TRIGGER reject_edit BEFORE UPDATE ON stream_servers
+            BEGIN SELECT RAISE(ABORT, 'test write failure'); END;").unwrap();
+        assert!(save_stream_server(&conn, &store, &input).is_err());
+        let config = load_resolved_stream_config(&conn, &store, &id).unwrap().unwrap();
+        assert_eq!(config.password, "initial");
+        assert_eq!(config.access_token.as_deref(), Some("initial-token"));
+
+        conn.execute_batch("DROP TRIGGER reject_edit").unwrap();
+        save_stream_server(&conn, &store, &input).unwrap();
+        input.password.clear();
+        input.access_token = None;
+        save_stream_server(&conn, &store, &input).unwrap();
+        let raw = get_stream_server_by_id(&conn, &id).unwrap().unwrap();
+        assert!(raw.password.is_empty());
+        assert!(raw.access_token.is_none());
+        assert!(raw.has_stored_password);
+        assert!(raw.has_stored_access_token);
+        let resolved = load_resolved_stream_config(&conn, &store, &id).unwrap().unwrap();
+        assert_eq!(resolved.password, "replacement");
+        assert_eq!(resolved.access_token.as_deref(), Some("replacement-token"));
+
+        let mut draft = raw.to_config().unwrap();
+        fill_saved_credentials(&mut draft, resolved.clone()).unwrap();
+        assert_eq!(draft.password, "replacement");
+        assert_eq!(draft.access_token.as_deref(), Some("replacement-token"));
+        draft.server_url = "http://different-server".into();
+        draft.password.clear();
+        assert!(fill_saved_credentials(&mut draft, resolved).is_err());
+        assert!(draft.password.is_empty());
     }
 
     /// 已下线云盘类型（`pan115` 等）不能被兜底成 Navidrome。

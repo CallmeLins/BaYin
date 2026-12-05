@@ -35,6 +35,10 @@ pub fn build_blocking_client_for(base_url: &str) -> Result<reqwest::blocking::Cl
     build_blocking_client_with_timeout(base_url, CONNECT_TIMEOUT, REQUEST_TIMEOUT)
 }
 
+pub fn blocking_client_builder_for(base_url: &str) -> reqwest::blocking::ClientBuilder {
+    blocking_client_builder(base_url, CONNECT_TIMEOUT, REQUEST_TIMEOUT)
+}
+
 /// 带自定义超时的 blocking client。
 ///
 /// 用于「批量探测」场景：例如 SSDP 发现后逐个拉设备描述，局域网里混着大量
@@ -45,13 +49,31 @@ pub fn build_blocking_client_with_timeout(
     connect_timeout: Duration,
     timeout: Duration,
 ) -> Result<reqwest::blocking::Client, String> {
+    blocking_client_builder(base_url, connect_timeout, timeout)
+        .build()
+        .map_err(|err| format!("Failed to create HTTP client: {err}"))
+}
+
+fn blocking_client_builder(
+    base_url: &str,
+    connect_timeout: Duration,
+    timeout: Duration,
+) -> reqwest::blocking::ClientBuilder {
     let mut b = reqwest::blocking::Client::builder()
         .connect_timeout(connect_timeout)
         .timeout(timeout);
     if should_relax_tls(base_url) {
-        b = b.danger_accept_invalid_certs(true);
+        let origin = url::Url::parse(base_url).ok().map(|url| url.origin());
+        let default_redirect = reqwest::redirect::Policy::default();
+        b = b.danger_accept_invalid_certs(true).redirect(reqwest::redirect::Policy::custom(move |attempt| {
+            if origin.as_ref() == Some(&attempt.url().origin()) {
+                default_redirect.redirect(attempt)
+            } else {
+                attempt.stop()
+            }
+        }));
     }
-    b.build().map_err(|e| format!("Failed to create HTTP client: {e}"))
+    b
 }
 
 #[cfg(test)]

@@ -91,6 +91,7 @@ pub trait SourceConnector: Send + Sync + 'static {
         existing_modified: Option<&HashMap<String, i64>>,
         progress: Option<ScanProgress>,
         read_tags: bool,
+        checkpoint: Option<std::sync::Arc<scan::checkpoint::ScanCheckpoint>>,
     ) -> Result<Vec<ScannedSong>, String>;
 
     // ---------- 播放 ----------
@@ -309,6 +310,7 @@ impl SourceConnector for SubsonicConnector {
         _existing_modified: Option<&HashMap<String, i64>>,
         _progress: Option<ScanProgress>,
         _read_tags: bool,
+        _checkpoint: Option<std::sync::Arc<scan::checkpoint::ScanCheckpoint>>,
     ) -> Result<Vec<ScannedSong>, String> {
         pollster::block_on(subsonic::fetch_all_songs(config))
     }
@@ -348,14 +350,16 @@ impl SourceConnector for WebdavConnector {
         existing_modified: Option<&HashMap<String, i64>>,
         progress: Option<ScanProgress>,
         read_tags: bool,
+        checkpoint: Option<std::sync::Arc<scan::checkpoint::ScanCheckpoint>>,
     ) -> Result<Vec<ScannedSong>, String> {
-        pollster::block_on(webdav::fetch_all_songs(
+        webdav::fetch_all_songs(
             config,
             cover_cache,
             existing_modified,
             progress,
             read_tags,
-        ))
+            checkpoint.as_deref(),
+        )
     }
     fn get_stream_url(&self, config: &StreamServerConfig, song_id: &str) -> String {
         webdav::stream_url(config, song_id)
@@ -479,6 +483,7 @@ impl SourceConnector for JellyfinConnector {
         _existing_modified: Option<&HashMap<String, i64>>,
         _progress: Option<ScanProgress>,
         _read_tags: bool,
+        _checkpoint: Option<std::sync::Arc<scan::checkpoint::ScanCheckpoint>>,
     ) -> Result<Vec<ScannedSong>, String> {
         pollster::block_on(jellyfin::fetch_all_songs(config))
     }
@@ -518,6 +523,7 @@ impl SourceConnector for S3Connector {
         existing_modified: Option<&HashMap<String, i64>>,
         progress: Option<ScanProgress>,
         read_tags: bool,
+        _checkpoint: Option<std::sync::Arc<scan::checkpoint::ScanCheckpoint>>,
     ) -> Result<Vec<ScannedSong>, String> {
         s3::fetch_all_songs(config, cover_cache, existing_modified, progress, read_tags)
     }
@@ -615,6 +621,7 @@ impl SourceConnector for UpnpConnector {
         _existing_modified: Option<&HashMap<String, i64>>,
         progress: Option<ScanProgress>,
         _read_tags: bool,
+        _checkpoint: Option<std::sync::Arc<scan::checkpoint::ScanCheckpoint>>,
     ) -> Result<Vec<ScannedSong>, String> {
         upnp::fetch_all_songs(config, progress)
     }
@@ -693,6 +700,7 @@ impl SourceConnector for FtpConnector {
         existing_modified: Option<&HashMap<String, i64>>,
         progress: Option<ScanProgress>,
         read_tags: bool,
+        _checkpoint: Option<std::sync::Arc<scan::checkpoint::ScanCheckpoint>>,
     ) -> Result<Vec<ScannedSong>, String> {
         ftp::fetch_all_songs(config, cover_cache, existing_modified, progress, read_tags)
     }
@@ -806,6 +814,7 @@ impl SourceConnector for LocalConnector {
         existing_modified: Option<&HashMap<String, i64>>,
         progress: Option<ScanProgress>,
         read_tags: bool,
+        _checkpoint: Option<std::sync::Arc<scan::checkpoint::ScanCheckpoint>>,
     ) -> Result<Vec<ScannedSong>, String> {
         localfs::fetch_all_songs(config, cover_cache, existing_modified, progress, read_tags)
     }
@@ -903,6 +912,7 @@ impl SourceConnector for PlexConnector {
         _existing_modified: Option<&HashMap<String, i64>>,
         _progress: Option<ScanProgress>,
         _read_tags: bool,
+        _checkpoint: Option<std::sync::Arc<scan::checkpoint::ScanCheckpoint>>,
     ) -> Result<Vec<ScannedSong>, String> {
         plex::fetch_all_songs(config)
     }
@@ -941,6 +951,7 @@ impl SourceConnector for FnMusicConnector {
         existing_modified: Option<&HashMap<String, i64>>,
         progress: Option<ScanProgress>,
         read_tags: bool,
+        _checkpoint: Option<std::sync::Arc<scan::checkpoint::ScanCheckpoint>>,
     ) -> Result<Vec<ScannedSong>, String> {
         fnmusic::fetch_all_songs(config, cover_cache, existing_modified, progress, read_tags)
     }
@@ -988,6 +999,7 @@ impl SourceConnector for DaoLiYuConnector {
         existing_modified: Option<&HashMap<String, i64>>,
         progress: Option<ScanProgress>,
         read_tags: bool,
+        _checkpoint: Option<std::sync::Arc<scan::checkpoint::ScanCheckpoint>>,
     ) -> Result<Vec<ScannedSong>, String> {
         daoliyu::fetch_all_songs(config, cover_cache, existing_modified, progress, read_tags)
     }
