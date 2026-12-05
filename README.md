@@ -104,6 +104,8 @@ BaYin 支持所有实现了 [Navidrome](https://www.navidrome.org/)、[Jellyfin]
 
 #### 安装依赖
 
+`src-ui` 指向私有的 `BaYinUI` 仓库，初始化子模块需要该仓库的读取权限。GitHub Actions 的 `Checks` 使用 `PAT_TOKEN` 仓库密钥，令牌须能读取 `BaYin` 和 `BaYinUI` 的 Contents。来自外部 fork 的 PR 不运行这项检查，以免向其暴露私有子模块。
+
 ```bash
 # 克隆仓库（包含子模块）
 git clone --recursive https://github.com/CallmeLins/BaYin.git

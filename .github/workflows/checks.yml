@@ -10,11 +10,22 @@ permissions:
 
 jobs:
   check:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: windows-2022
     steps:
+      - name: Verify submodule credentials are configured
+        shell: bash
+        env:
+          PAT_TOKEN: ${{ secrets.PAT_TOKEN }}
+        run: |
+          if [ -z "$PAT_TOKEN" ]; then
+            echo '::error::Configure the PAT_TOKEN Actions secret with Contents: Read access to BaYin and the private BaYinUI submodule.'
+            exit 1
+          fi
       - uses: actions/checkout@v4
         with:
           submodules: recursive
+          token: ${{ secrets.PAT_TOKEN }}
           persist-credentials: false
       - uses: actions/setup-node@v4
         with:
