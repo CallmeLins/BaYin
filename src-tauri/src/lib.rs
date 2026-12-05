@@ -5,6 +5,8 @@ mod playback_control;
 mod source;
 
 #[cfg(target_os = "windows")]
+mod desktop_glass;
+#[cfg(target_os = "windows")]
 mod taskbar_thumbnail_toolbar_windows;
 mod db;
 mod models;
@@ -127,6 +129,8 @@ use commands::{
     TrustState,
 };
 use db::DbState;
+#[cfg(target_os = "windows")]
+use desktop_glass::set_desktop_glass;
 use rayon::iter::{IntoParallelRefIterator, ParallelIterator};
 use std::sync::Mutex;
 use tauri::{Emitter, Manager};
@@ -278,6 +282,8 @@ pub fn run() {
             set_tray_language,
             #[cfg(desktop)]
             set_tray_muted,
+            #[cfg(target_os = "windows")]
+            set_desktop_glass,
             // 音频引擎命令
             audio_play,
             audio_pause,
@@ -321,6 +327,9 @@ pub fn run() {
             }
         })
         .setup(|app| {
+            #[cfg(target_os = "windows")]
+            app.manage(desktop_glass::GlassState::default());
+
             // 初始化数据库
             // Desktop + Android: register the updater plugin (latest.json + signature verification).
             // If updater config is missing (pubkey/endpoints), skip without crashing.

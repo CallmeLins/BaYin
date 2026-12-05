@@ -356,6 +356,7 @@ dependencies = [
  "cpal",
  "crossbeam-channel",
  "flate2",
+ "haze",
  "image",
  "jni",
  "keyring",
@@ -391,6 +392,7 @@ dependencies = [
  "tauri-plugin-window-state",
  "url",
  "walkdir",
+ "window-vibrancy",
  "windows 0.61.3",
 ]
 
@@ -2077,6 +2079,19 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6ba4ff7128dee98c7dc9794b6a411377e1404dba1c97deb8d1a55297bd25d8af"
 dependencies = [
  "hashbrown 0.14.5",
+]
+
+[[package]]
+name = "haze"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "856fc7ff8aa1af59172b914a944b869becfb0bf2d336e1753a5d0e7dcd03d84f"
+dependencies = [
+ "raw-window-handle",
+ "windows 0.61.3",
+ "windows-collections",
+ "windows-core 0.61.2",
+ "windows-numerics",
 ]
 
 [[package]]
