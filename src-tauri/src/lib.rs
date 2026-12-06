@@ -257,6 +257,9 @@ pub fn run() {
             // 高级扫描命令
             scan_local_to_db,
             scan_stream_to_db,
+            commands::begin_manual_scan,
+            commands::cancel_manual_scan,
+            commands::end_manual_scan,
             // 封面缓存命令
             get_cover_url,
             get_cover_urls_batch,
@@ -366,6 +369,7 @@ pub fn run() {
                 ))
             });
             app.manage(DbState(Mutex::new(conn), cred_store));
+            app.manage(commands::ManualScanState::default());
             app.manage(trust_state);
 
             // 初始化封面缓存

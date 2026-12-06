@@ -237,6 +237,18 @@ pub fn scan_dir(
     progress: Option<crate::source::ScanProgress>,
     read_tags: bool,
 ) -> Result<Vec<ScannedSong>, String> {
+    scan_dir_controlled(config, cover_cache, existing_modified, dir_url, progress, read_tags, &Default::default())
+}
+
+fn scan_dir_controlled(
+    config: &StreamServerConfig,
+    cover_cache: Option<&CoverCache>,
+    existing_modified: Option<&HashMap<String, i64>>,
+    dir_url: &str,
+    progress: Option<crate::source::ScanProgress>,
+    read_tags: bool,
+    control: &crate::source::scan::control::ScanControl,
+) -> Result<Vec<ScannedSong>, String> {
     let root = if dir_url.trim().is_empty() {
         root_path(config)?
     } else {
@@ -249,6 +261,7 @@ pub fn scan_dir(
     // 先收集待处理文件，才能给出准确的进度总数。
     let mut files = Vec::new();
     for entry in walkdir::WalkDir::new(&root).follow_links(false) {
+        control.check()?;
         let entry = entry.map_err(|err| format!("目录扫描未完成: {err}"))?;
         if entry.file_type().is_file() && is_audio_file(entry.path()) {
             files.push(entry.into_path());
@@ -259,6 +272,7 @@ pub fn scan_dir(
     let mut out = Vec::with_capacity(total);
 
     for (idx, path) in files.iter().enumerate() {
+        control.check()?;
         let key = path_string(path);
         let meta = std::fs::metadata(path).ok();
         let modified = meta.as_ref().and_then(modified_secs);
@@ -301,15 +315,17 @@ pub fn fetch_all_songs(
     existing_modified: Option<&HashMap<String, i64>>,
     progress: Option<crate::source::ScanProgress>,
     read_tags: bool,
+    control: &crate::source::scan::control::ScanControl,
 ) -> Result<Vec<ScannedSong>, String> {
     let root = root_path(config)?;
-    scan_dir(
+    scan_dir_controlled(
         config,
         cover_cache,
         existing_modified,
         &path_string(&root),
         progress,
         read_tags,
+        control,
     )
 }
 

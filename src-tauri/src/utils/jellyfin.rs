@@ -213,7 +213,10 @@ fn convert_item(item: &JellyfinItem, config: &StreamServerConfig) -> ScannedSong
 }
 
 /// 获取所有音频项
-pub async fn fetch_all_songs(config: &StreamServerConfig) -> Result<Vec<ScannedSong>, String> {
+pub async fn fetch_all_songs(
+    config: &StreamServerConfig,
+    control: &crate::source::scan::control::ScanControl,
+) -> Result<Vec<ScannedSong>, String> {
     let user_id = config
         .user_id
         .as_deref()
@@ -227,10 +230,13 @@ pub async fn fetch_all_songs(config: &StreamServerConfig) -> Result<Vec<ScannedS
     let url = format!("{}/Users/{}/Items", base_url(config), user_id);
 
     let mut all_songs = Vec::new();
+    let mut seen = std::collections::HashSet::new();
     let mut start_index: u64 = 0;
+    let mut expected_total = None;
     let page_size: u64 = 500;
 
     loop {
+        control.check()?;
         let mut req = client
             .get(&url)
             .query(&[
@@ -259,14 +265,24 @@ pub async fn fetch_all_songs(config: &StreamServerConfig) -> Result<Vec<ScannedS
             .await
             .map_err(|e| format!("解析响应失败: {}", e))?;
 
+        if *expected_total.get_or_insert(data.total_record_count) != data.total_record_count {
+            return Err("Jellyfin 曲库总数在分页期间发生变化".into());
+        }
+
         let count = data.items.len() as u64;
         for item in &data.items {
+            if item.id.trim().is_empty() || !seen.insert(item.id.clone()) {
+                return Err("Jellyfin 分页含有缺少 ID 或重复的曲目".into());
+            }
             all_songs.push(convert_item(item, config));
         }
 
         start_index += count;
-        if start_index >= data.total_record_count || count == 0 {
+        if start_index == data.total_record_count {
             break;
+        }
+        if count == 0 || start_index > data.total_record_count {
+            return Err("Jellyfin 分页未返回完整曲库".into());
         }
     }
 

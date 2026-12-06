@@ -5,4 +5,5 @@
 //! - 本地扫描的断点状态存取见 `crate::db::resume`（`scan_resume` 表）。
 
 pub mod checkpoint;
+pub mod control;
 pub mod incremental;

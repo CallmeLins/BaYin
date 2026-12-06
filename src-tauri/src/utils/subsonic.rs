@@ -4,17 +4,17 @@ use std::collections::HashSet;
 
 use rand::Rng;
 use reqwest::Client;
-use serde::{de::DeserializeOwned, Deserialize};
+use serde::Deserialize;
 use serde_json::Value;
 
 use crate::models::{
-    ConnectionTestResult, GetAlbumList2Response, GetArtistResponse, GetArtistsResponse,
-    PingResponse, ScannedSong, StreamServerConfig,
+    ConnectionTestResult, PingResponse, ScannedSong, StreamServerConfig,
     SubsonicPlaylistResponse, SubsonicPlaylistsResponse, SubsonicResponse, SubsonicSong,
 };
 use crate::utils::audio::extract_filename_from_path_str;
+use crate::source::scan::control::ScanControl;
 use crate::utils::datetime::parse_datetime_to_epoch_seconds;
-use crate::utils::http::build_client_for;
+use crate::utils::http::{build_blocking_client_for, build_client_for};
 
 /// Lossless audio suffixes.
 const LOSSLESS_SUFFIXES: &[&str] = &["flac", "wav", "ape", "aiff", "dsf", "dff", "alac"];
@@ -22,6 +22,7 @@ const SUBSONIC_API_VERSION: &str = "1.16.1";
 const SUBSONIC_LEGACY_API_VERSION: &str = "1.12.0";
 const SEARCH_PAGE_SIZE: u64 = 5000;
 const ALBUM_PAGE_SIZE: u64 = 500;
+const MAX_INVENTORY_PAGES: usize = 5000;
 
 /// 生成 Subsonic API 认证参数
 fn generate_auth_params(config: &StreamServerConfig, include_format: bool) -> Vec<(&str, String)> {
@@ -94,88 +95,6 @@ fn music_folder_param(config: &StreamServerConfig) -> Option<(&'static str, Stri
     } else {
         Some(("musicFolderId", id.to_string()))
     }
-}
-
-fn json_kind(value: &Value) -> &'static str {
-    match value {
-        Value::Null => "null",
-        Value::Bool(_) => "bool",
-        Value::Number(_) => "number",
-        Value::String(_) => "string",
-        Value::Array(_) => "array",
-        Value::Object(_) => "object",
-    }
-}
-
-fn truncate_for_log(input: &str, max_chars: usize) -> String {
-    if input.chars().count() <= max_chars {
-        return input.to_string();
-    }
-    let truncated: String = input.chars().take(max_chars).collect();
-    format!("{}…(truncated)", truncated)
-}
-
-fn summarize_subsonic_payload(endpoint: &str, sub: &serde_json::Map<String, Value>) -> String {
-    let mut details: Vec<String> = vec![format!("keys={}", sub.keys().cloned().collect::<Vec<_>>().join(","))];
-
-    match endpoint {
-        "search3" => {
-            let shape = sub
-                .get("searchResult3")
-                .map(json_kind)
-                .unwrap_or("missing");
-            let song_shape = sub
-                .get("searchResult3")
-                .and_then(|v| v.get("song"))
-                .map(json_kind)
-                .unwrap_or("missing");
-            details.push(format!("searchResult3={}", shape));
-            details.push(format!("searchResult3.song={}", song_shape));
-        }
-        "getAlbumList2" => {
-            let list_shape = sub.get("albumList2").map(json_kind).unwrap_or("missing");
-            let album_shape = sub
-                .get("albumList2")
-                .and_then(|v| v.get("album"))
-                .map(json_kind)
-                .unwrap_or("missing");
-            details.push(format!("albumList2={}", list_shape));
-            details.push(format!("albumList2.album={}", album_shape));
-        }
-        "getAlbum" => {
-            let album_shape = sub.get("album").map(json_kind).unwrap_or("missing");
-            let song_shape = sub
-                .get("album")
-                .and_then(|v| v.get("song"))
-                .map(json_kind)
-                .unwrap_or("missing");
-            details.push(format!("album={}", album_shape));
-            details.push(format!("album.song={}", song_shape));
-        }
-        "getArtists" => {
-            let artists_shape = sub.get("artists").map(json_kind).unwrap_or("missing");
-            let index_shape = sub
-                .get("artists")
-                .and_then(|v| v.get("index"))
-                .map(json_kind)
-                .unwrap_or("missing");
-            details.push(format!("artists={}", artists_shape));
-            details.push(format!("artists.index={}", index_shape));
-        }
-        "getArtist" => {
-            let artist_shape = sub.get("artist").map(json_kind).unwrap_or("missing");
-            let album_shape = sub
-                .get("artist")
-                .and_then(|v| v.get("album"))
-                .map(json_kind)
-                .unwrap_or("missing");
-            details.push(format!("artist={}", artist_shape));
-            details.push(format!("artist.album={}", album_shape));
-        }
-        _ => {}
-    }
-
-    details.join(" | ")
 }
 
 /// 测试连接
@@ -313,6 +232,10 @@ async fn request_subsonic_value(
         .await
         .map_err(|e| format!("解析响应失败: {}", e))?;
 
+    checked_response(&root, config, endpoint)
+}
+
+fn checked_response(root: &Value, config: &StreamServerConfig, endpoint: &str) -> Result<Value, String> {
     let sub = root
         .get("subsonic-response")
         .and_then(|v| v.as_object())
@@ -347,35 +270,6 @@ async fn request_subsonic_value(
     Ok(Value::Object(sub.clone()))
 }
 
-async fn request_subsonic<T: DeserializeOwned>(
-    client: &Client,
-    config: &StreamServerConfig,
-    endpoint: &str,
-    extra_params: Vec<(&str, String)>,
-) -> Result<T, String> {
-    let sub_value = request_subsonic_value(client, config, endpoint, extra_params).await?;
-    serde_json::from_value(sub_value.clone()).map_err(|e| {
-        let summary = sub_value
-            .as_object()
-            .map(|sub| summarize_subsonic_payload(endpoint, sub))
-            .unwrap_or_else(|| "subsonic-response is not object".to_string());
-        let snippet = truncate_for_log(&sub_value.to_string(), 1400);
-        log::debug!(
-            "[subsonic-debug] endpoint={} auth={} musicFolderId={} parse_error={} summary={}",
-            endpoint,
-            if config.legacy_auth { "legacy" } else { "token" },
-            config.music_folder_id.as_deref().unwrap_or("<none>"),
-            e,
-            summary
-        );
-        log::debug!(
-            "[subsonic-debug] endpoint={} payload_snippet={}",
-            endpoint, snippet
-        );
-        format!("API 响应字段解析失败({}): {}", endpoint, e)
-    })
-}
-
 fn looks_like_song_object(map: &serde_json::Map<String, Value>) -> bool {
     if !map.contains_key("id") {
         return false;
@@ -393,67 +287,153 @@ fn looks_like_song_object(map: &serde_json::Map<String, Value>) -> bool {
         || map.contains_key("track")
 }
 
-fn collect_songs_from_value(value: &Value, out: &mut Vec<SubsonicSong>, depth: usize) {
+fn collect_songs_from_value(value: &Value, out: &mut Vec<SubsonicSong>, depth: usize) -> Result<(), String> {
     if depth > 4 {
-        return;
+        return Err("Subsonic 曲目响应嵌套过深".into());
     }
 
     match value {
         Value::Array(items) => {
             for item in items {
-                collect_songs_from_value(item, out, depth + 1);
+                collect_songs_from_value(item, out, depth + 1)?;
             }
         }
         Value::Object(map) => {
             if looks_like_song_object(map) {
-                if let Ok(song) = serde_json::from_value::<SubsonicSong>(Value::Object(map.clone())) {
-                    out.push(song);
-                    return;
+                let song: SubsonicSong = serde_json::from_value(value.clone())
+                    .map_err(|err| format!("Subsonic 曲目解析失败: {err}"))?;
+                if song.id.trim().is_empty() {
+                    return Err("Subsonic 曲目缺少 ID".into());
                 }
+                out.push(song);
+                return Ok(());
             }
 
+            let mut has_entries = false;
             for key in ["song", "songs", "entry", "child", "track", "items", "data"] {
                 if let Some(next) = map.get(key) {
-                    collect_songs_from_value(next, out, depth + 1);
+                    has_entries = true;
+                    collect_songs_from_value(next, out, depth + 1)?;
                 }
             }
+            if !has_entries {
+                return Err("Subsonic 曲目响应含有无效条目".into());
+            }
         }
-        _ => {}
+        Value::Null if depth == 0 => {}
+        _ => return Err("Subsonic 曲目响应格式无效".into()),
+    }
+    Ok(())
+}
+
+fn inventory_object<'a>(sub: &'a Value, key: &str) -> Result<&'a serde_json::Map<String, Value>, String> {
+    sub.get(key).and_then(Value::as_object).ok_or_else(|| format!("Subsonic 响应缺少有效的 {key}"))
+}
+
+fn entries(value: Option<&Value>) -> Result<&[Value], String> {
+    match value {
+        None | Some(Value::Null) => Ok(&[]),
+        Some(Value::Array(items)) => Ok(items),
+        Some(item @ Value::Object(_)) => Ok(std::slice::from_ref(item)),
+        _ => Err("Subsonic 列表响应格式无效".into()),
     }
 }
 
-fn extract_search3_songs(sub: &Value) -> Vec<SubsonicSong> {
-    let mut songs = Vec::new();
-    if let Some(search_result) = sub.get("searchResult3") {
-        if let Some(song_value) = search_result.get("song") {
-            collect_songs_from_value(song_value, &mut songs, 0);
-        } else {
-            collect_songs_from_value(search_result, &mut songs, 0);
-        }
-    }
-    songs
+fn inventory_ids(value: Option<&Value>) -> Result<Vec<String>, String> {
+    entries(value)?.iter().map(|item| {
+        item.get("id").and_then(Value::as_str).filter(|id| !id.trim().is_empty())
+            .map(str::to_owned).ok_or_else(|| "Subsonic 列表条目缺少有效 ID".into())
+    }).collect()
 }
 
-fn extract_album_songs(sub: &Value) -> Vec<SubsonicSong> {
+fn extract_search3_songs(sub: &Value) -> Result<Vec<SubsonicSong>, String> {
+    let result = inventory_object(sub, "searchResult3")?;
     let mut songs = Vec::new();
-    if let Some(album_value) = sub.get("album") {
-        if let Some(song_value) = album_value.get("song") {
-            collect_songs_from_value(song_value, &mut songs, 0);
-        } else {
-            collect_songs_from_value(album_value, &mut songs, 0);
+    for key in ["song", "songs", "entry", "child", "track", "items", "data"] {
+        if let Some(value) = result.get(key) {
+            collect_songs_from_value(value, &mut songs, 0)?;
         }
     }
-    songs
+    Ok(songs)
+}
+
+fn extract_album_songs(sub: &Value) -> Result<Vec<SubsonicSong>, String> {
+    let album = inventory_object(sub, "album")?;
+    let mut songs = Vec::new();
+    for key in ["song", "songs", "entry", "child", "items", "data"] {
+        if let Some(value) = album.get(key) {
+            collect_songs_from_value(value, &mut songs, 0)?;
+        }
+    }
+    if album.get("songCount").and_then(Value::as_u64).is_some_and(|count| count != songs.len() as u64) {
+        return Err("Subsonic 专辑曲目数量与响应不符".into());
+    }
+    Ok(songs)
+}
+
+#[cfg(test)]
+mod inventory_tests {
+    use super::*;
+    use serde_json::json;
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpListener;
+    use std::time::Duration;
+
+    #[test]
+    fn malformed_tracks_are_not_silently_dropped() {
+        let valid = json!({"id": "song", "title": "Song"});
+        assert!(extract_search3_songs(&json!({"searchResult3": {"song": [valid, {"title": "Missing ID"}]}})).is_err());
+        assert!(extract_album_songs(&json!({"album": {"songCount": 1}})).is_err());
+        assert!(extract_search3_songs(&json!({"searchResult3": {}})).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_failed_album_request_rejects_the_entire_fallback() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let config = StreamServerConfig {
+            server_type: crate::models::ServerType::Navidrome,
+            server_name: "Test".into(),
+            server_url: format!("http://{}", listener.local_addr().unwrap()),
+            username: "test".into(),
+            password: String::new(),
+            legacy_auth: false,
+            music_folder_id: None,
+            base_path: None,
+            access_token: None,
+            user_id: None,
+        };
+        let server = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+                let request: Vec<_> = BufReader::new(&mut stream).lines().map(Result::unwrap)
+                    .take_while(|line| !line.is_empty()).collect();
+                let response = if request[0].contains("id=failed") {
+                    json!({"status": "failed", "error": {"code": 70, "message": "Album unavailable"}})
+                } else {
+                    json!({"status": "ok", "album": {"songCount": 1, "song": {"id": "track", "title": "Track"}}})
+                };
+                let body = json!({"subsonic-response": response}).to_string();
+                write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body).unwrap();
+            }
+        });
+        let result = fetch_inventory_details(&config, "getAlbum", &["ok".into(), "failed".into()], &ScanControl::default(), extract_album_songs);
+        assert!(result.unwrap_err().contains("Album unavailable"));
+        server.join().unwrap();
+    }
 }
 
 async fn fetch_songs_via_search3(
     client: &Client,
     config: &StreamServerConfig,
+    control: &ScanControl,
 ) -> Result<Vec<SubsonicSong>, String> {
     let mut songs = Vec::new();
     let mut offset = 0_u64;
+    let mut seen = HashSet::new();
 
-    loop {
+    for _ in 0..MAX_INVENTORY_PAGES {
+        control.check()?;
         let mut params = vec![
             ("query", "".to_string()),
             ("songCount", SEARCH_PAGE_SIZE.to_string()),
@@ -475,36 +455,32 @@ async fn fetch_songs_via_search3(
         )
         .await?;
 
-        let page_songs = extract_search3_songs(&sub);
+        let page_songs = extract_search3_songs(&sub)?;
         let count = page_songs.len() as u64;
         if count == 0 {
-            log::debug!(
-                "[subsonic-debug] endpoint=search3 empty-page offset={} payload_snippet={}",
-                offset,
-                truncate_for_log(&sub.to_string(), 1000)
-            );
+            return Ok(songs);
         }
-
+        if page_songs.iter().any(|song| !seen.insert(song.id.clone())) {
+            return Err("Subsonic 搜索分页包含重复曲目".into());
+        }
         songs.extend(page_songs);
         offset += count;
-
-        if count < SEARCH_PAGE_SIZE {
-            break;
-        }
     }
 
-    Ok(songs)
+    Err("Subsonic 搜索超过分页上限".into())
 }
 
 async fn fetch_album_ids_via_album_list2(
     client: &Client,
     config: &StreamServerConfig,
+    control: &ScanControl,
 ) -> Result<Vec<String>, String> {
     let mut album_ids = Vec::new();
     let mut seen = HashSet::new();
     let mut offset = 0_u64;
 
-    loop {
+    for _ in 0..MAX_INVENTORY_PAGES {
+        control.check()?;
         let mut params = vec![
             ("type", "alphabeticalByName".to_string()),
             ("size", ALBUM_PAGE_SIZE.to_string()),
@@ -514,7 +490,7 @@ async fn fetch_album_ids_via_album_list2(
             params.push(param);
         }
 
-        let data: GetAlbumList2Response = request_subsonic(
+        let data = request_subsonic_value(
             client,
             config,
             "getAlbumList2",
@@ -522,26 +498,20 @@ async fn fetch_album_ids_via_album_list2(
         )
         .await?;
 
-        let albums = data
-            .album_list2
-            .and_then(|list| list.album)
-            .map(|album| album.into_vec())
-            .unwrap_or_default();
+        let albums = inventory_ids(inventory_object(&data, "albumList2")?.get("album"))?;
         let count = albums.len() as u64;
-
-        for album in albums {
-            if seen.insert(album.id.clone()) {
-                album_ids.push(album.id);
-            }
+        if count == 0 {
+            return Ok(album_ids);
+        }
+        if albums.iter().any(|id| !seen.insert(id.clone())) {
+            return Err("Subsonic 专辑分页包含重复条目".into());
         }
 
+        album_ids.extend(albums);
         offset += count;
-        if count < ALBUM_PAGE_SIZE {
-            break;
-        }
     }
 
-    Ok(album_ids)
+    Err("Subsonic 专辑列表超过分页上限".into())
 }
 
 async fn fetch_artist_ids(
@@ -552,21 +522,18 @@ async fn fetch_artist_ids(
     if let Some(param) = music_folder_param(config) {
         params.push(param);
     }
-    let data: GetArtistsResponse = request_subsonic(client, config, "getArtists", params).await?;
+    let data = request_subsonic_value(client, config, "getArtists", params).await?;
 
     let mut artist_ids = Vec::new();
     let mut seen = HashSet::new();
-    let indexes = data
-        .artists
-        .and_then(|artists| artists.index)
-        .map(|index| index.into_vec())
-        .unwrap_or_default();
+    let indexes = entries(inventory_object(&data, "artists")?.get("index"))?;
 
     for index in indexes {
-        let artists = index.artist.map(|artist| artist.into_vec()).unwrap_or_default();
+        let index = index.as_object().ok_or("Subsonic 艺人索引格式无效")?;
+        let artists = inventory_ids(index.get("artist"))?;
         for artist in artists {
-            if seen.insert(artist.id.clone()) {
-                artist_ids.push(artist.id);
+            if seen.insert(artist.clone()) {
+                artist_ids.push(artist);
             }
         }
     }
@@ -575,130 +542,57 @@ async fn fetch_artist_ids(
 }
 
 async fn fetch_album_ids_via_artists(
-    _client: &Client,
+    client: &Client,
     config: &StreamServerConfig,
+    control: &ScanControl,
 ) -> Result<Vec<String>, String> {
-    let artist_ids = fetch_artist_ids(_client, config).await?;
-    if artist_ids.is_empty() {
-        return Ok(Vec::new());
-    }
-
-    // Parallelize per-artist requests to avoid N+1 sequential bottleneck.
-    let results: Vec<Result<Vec<String>, String>> = artist_ids
-        .into_iter()
-        .collect::<Vec<_>>()
-        .chunks(16) // up to 16 concurrent requests
-        .flat_map(|chunk| {
-            use rayon::prelude::*;
-            let bclient = reqwest::blocking::Client::new();
-            chunk
-                .par_iter()
-                .map(|artist_id| {
-                    let url = build_url(config, "getArtist");
-                    let mut params = generate_auth_params(config, true);
-                    params.push(("id", artist_id.to_string()));
-                    let resp = bclient
-                        .get(&url)
-                        .query(&params)
-                        .send()
-                        .map_err(|e| format!("Request failed: {}", e))?;
-                    if !resp.status().is_success() {
-                        return Err(format!("HTTP {}", resp.status()));
-                    }
-                    let root: Value = resp
-                        .json()
-                        .map_err(|e| format!("Parse error: {}", e))?;
-                    let sub = root
-                        .get("subsonic-response")
-                        .and_then(|v| v.as_object())
-                        .ok_or("Missing subsonic-response")?;
-                    let data: GetArtistResponse =
-                        serde_json::from_value(Value::Object(sub.clone()))
-                            .map_err(|e| format!("Deserialize error: {}", e))?;
-                    let albums = data
-                        .artist
-                        .and_then(|artist| artist.album)
-                        .map(|album| album.into_vec())
-                        .unwrap_or_default();
-                    Ok(albums.into_iter().map(|a| a.id).collect::<Vec<_>>())
-                })
-                .collect::<Vec<_>>()
-        })
-        .collect();
-
-    let mut album_ids = Vec::new();
-    let mut seen = HashSet::new();
-    for result in results {
-        match result {
-            Ok(ids) => {
-                for id in ids {
-                    if seen.insert(id.clone()) {
-                        album_ids.push(id);
-                    }
-                }
-            }
-            Err(err) => {
-                log::warn!("Subsonic artist fallback failed: {}", err);
-            }
+    let artist_ids = fetch_artist_ids(client, config).await?;
+    let mut album_ids = fetch_inventory_details(config, "getArtist", &artist_ids, control, |data| {
+        let artist = inventory_object(data, "artist")?;
+        let ids = inventory_ids(artist.get("album"))?;
+        if artist.get("albumCount").and_then(Value::as_u64).is_some_and(|count| count != ids.len() as u64) {
+            return Err("Subsonic 艺人专辑数量与响应不符".into());
         }
-    }
-
+        Ok(ids)
+    })?;
+    let mut seen = HashSet::new();
+    album_ids.retain(|id| seen.insert(id.clone()));
     Ok(album_ids)
 }
 
-async fn fetch_songs_by_album_ids(
-    _client: &Client,
+fn fetch_inventory_details<T: Send>(
     config: &StreamServerConfig,
-    album_ids: Vec<String>,
-) -> Result<Vec<SubsonicSong>, String> {
-    if album_ids.is_empty() {
+    endpoint: &str,
+    ids: &[String],
+    control: &ScanControl,
+    parse: impl Fn(&Value) -> Result<Vec<T>, String> + Sync,
+) -> Result<Vec<T>, String> {
+    use rayon::prelude::*;
+
+    if ids.is_empty() {
         return Ok(Vec::new());
     }
-
-    // Parallelize per-album requests to avoid N+1 sequential bottleneck.
-    let results: Vec<Result<Vec<SubsonicSong>, String>> = album_ids
-        .chunks(16)
-        .flat_map(|chunk| {
-            use rayon::prelude::*;
-            let bclient = reqwest::blocking::Client::new();
-            chunk
-                .par_iter()
-                .map(|album_id| {
-                    let url = build_url(config, "getAlbum");
-                    let mut params = generate_auth_params(config, true);
-                    params.push(("id", album_id.to_string()));
-                    let resp = bclient
-                        .get(&url)
-                        .query(&params)
-                        .send()
-                        .map_err(|e| format!("Request failed: {}", e))?;
-                    if !resp.status().is_success() {
-                        return Err(format!("HTTP {}", resp.status()));
-                    }
-                    let root: Value = resp
-                        .json()
-                        .map_err(|e| format!("Parse error: {}", e))?;
-                    let sub = root
-                        .get("subsonic-response")
-                        .and_then(|v| v.as_object())
-                        .ok_or("Missing subsonic-response")?;
-                    Ok(extract_album_songs(&Value::Object(sub.clone())))
-                })
-                .collect::<Vec<_>>()
-        })
-        .collect();
-
-    let mut songs = Vec::new();
-    for result in results {
-        match result {
-            Ok(s) => songs.extend(s),
-            Err(err) => {
-                log::warn!("Subsonic album fetch failed: {}", err);
+    let client = build_blocking_client_for(&base_url(config))?;
+    let url = build_url(config, endpoint);
+    let mut inventory = Vec::new();
+    for chunk in ids.chunks(16) {
+        let results = chunk.par_iter().map(|id| {
+            control.check()?;
+            let mut params = generate_auth_params(config, true);
+            params.push(("id", id.clone()));
+            let response = client.get(&url).query(&params).send()
+                .map_err(|err| format!("{endpoint} 请求失败: {}", err.without_url()))?;
+            if !response.status().is_success() {
+                return Err(format!("{endpoint} HTTP {}", response.status()));
             }
+            let root = response.json().map_err(|err| format!("{endpoint} 解析失败: {err}"))?;
+            parse(&checked_response(&root, config, endpoint)?)
+        }).collect::<Vec<_>>();
+        for result in results {
+            inventory.extend(result?);
         }
     }
-
-    Ok(songs)
+    Ok(inventory)
 }
 
 fn dedupe_songs_by_id(songs: Vec<SubsonicSong>) -> Vec<SubsonicSong> {
@@ -718,9 +612,10 @@ fn is_auth_mechanism_error(err: &str) -> bool {
         || lower.contains("authentication mechanism not supported")
 }
 
-async fn fetch_all_songs_once(config: &StreamServerConfig) -> Result<Vec<ScannedSong>, String> {
+async fn fetch_all_songs_once(config: &StreamServerConfig, control: &ScanControl) -> Result<Vec<ScannedSong>, String> {
     let client = build_client_for(&base_url(config))?;
     let mut search_error: Option<String> = None;
+    let mut album_error = None;
     log::debug!(
         "[subsonic-debug] scan_start server={} auth={} musicFolderId={}",
         config.server_url,
@@ -728,7 +623,7 @@ async fn fetch_all_songs_once(config: &StreamServerConfig) -> Result<Vec<Scanned
         config.music_folder_id.as_deref().unwrap_or("<none>")
     );
 
-    match fetch_songs_via_search3(&client, config).await {
+    match fetch_songs_via_search3(&client, config, control).await {
         Ok(songs) if !songs.is_empty() => {
             log::debug!("[subsonic-debug] strategy=search3 songs={}", songs.len());
             return Ok(dedupe_songs_by_id(songs)
@@ -745,10 +640,11 @@ async fn fetch_all_songs_once(config: &StreamServerConfig) -> Result<Vec<Scanned
         }
     }
 
-    match fetch_album_ids_via_album_list2(&client, config).await {
+    control.check()?;
+    match fetch_album_ids_via_album_list2(&client, config, control).await {
         Ok(album_ids) => {
             log::debug!("[subsonic-debug] strategy=getAlbumList2 album_ids={}", album_ids.len());
-            match fetch_songs_by_album_ids(&client, config, album_ids).await {
+            match fetch_inventory_details(config, "getAlbum", &album_ids, control, extract_album_songs) {
                 Ok(songs) if !songs.is_empty() => {
                     log::debug!("[subsonic-debug] strategy=getAlbumList2+getAlbum songs={}", songs.len());
                     return Ok(dedupe_songs_by_id(songs)
@@ -760,18 +656,25 @@ async fn fetch_all_songs_once(config: &StreamServerConfig) -> Result<Vec<Scanned
                     log::debug!("[subsonic-debug] strategy=getAlbumList2+getAlbum songs=0 -> artist fallback");
                 }
                 Err(err) => {
-                    log::debug!("[subsonic-debug] strategy=getAlbumList2+getAlbum failed: {}", err);
+                    return Err(format!("Subsonic 专辑扫描未完成: {err}"));
                 }
             }
         }
         Err(err) => {
             log::debug!("[subsonic-debug] strategy=getAlbumList2 failed: {}", err);
+            album_error = Some(err);
         }
     }
 
-    let album_ids = fetch_album_ids_via_artists(&client, config).await?;
+    control.check()?;
+    let album_ids = fetch_album_ids_via_artists(&client, config, control).await.map_err(|err| {
+        match (&search_error, &album_error) {
+            (Some(search), Some(albums)) => format!("Subsonic 扫描未完成: {err}; {search}; {albums}"),
+            _ => err,
+        }
+    })?;
     log::debug!("[subsonic-debug] strategy=getArtists+getArtist album_ids={}", album_ids.len());
-    let songs = fetch_songs_by_album_ids(&client, config, album_ids).await?;
+    let songs = fetch_inventory_details(config, "getAlbum", &album_ids, control, extract_album_songs)?;
     if !songs.is_empty() {
         log::debug!("[subsonic-debug] strategy=getArtists+getArtist+getAlbum songs={}", songs.len());
         return Ok(dedupe_songs_by_id(songs)
@@ -780,17 +683,15 @@ async fn fetch_all_songs_once(config: &StreamServerConfig) -> Result<Vec<Scanned
             .collect());
     }
 
-    if let Some(err) = search_error {
-        return Err(format!(
-            "Failed to fetch songs (search3 failed and fallbacks returned no results): {}",
-            err
-        ));
+    if let Some(err) = album_error {
+        let search_error = search_error.unwrap_or_default();
+        return Err(format!("无法确认 Subsonic 曲库为空: {err}; {search_error}"));
     }
-    Err("No songs found from search3 and all fallback paths".to_string())
+    Ok(Vec::new())
 }
 
-pub async fn fetch_all_songs(config: &StreamServerConfig) -> Result<Vec<ScannedSong>, String> {
-    match fetch_all_songs_once(config).await {
+pub async fn fetch_all_songs(config: &StreamServerConfig, control: &ScanControl) -> Result<Vec<ScannedSong>, String> {
+    match fetch_all_songs_once(config, control).await {
         Ok(songs) => Ok(songs),
         Err(err) if is_auth_mechanism_error(&err) => {
             let mut retry_config = config.clone();
@@ -803,7 +704,7 @@ pub async fn fetch_all_songs(config: &StreamServerConfig) -> Result<Vec<ScannedS
                     "token"
                 }
             );
-            fetch_all_songs_once(&retry_config)
+            fetch_all_songs_once(&retry_config, control)
                 .await
                 .map_err(|retry_err| format!("{}; retry failed: {}", err, retry_err))
         }

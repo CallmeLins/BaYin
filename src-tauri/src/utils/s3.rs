@@ -537,7 +537,7 @@ fn list_page(
     }
     let resp = req.send().map_err(|e| format!("S3 请求失败: {e}"))?;
     let status = resp.status();
-    let body = resp.text().unwrap_or_default();
+    let body = resp.text().map_err(|err| format!("S3 列举响应读取失败: {err}"))?;
     if !status.is_success() {
         return Err(format!(
             "S3 列举失败（HTTP {}）: {}",
@@ -545,24 +545,27 @@ fn list_page(
             summarize_xml_error(&body)
         ));
     }
-    Ok(parse_list_response(&body))
+    parse_list_response(&body)
 }
 
 /// 解析 `ListObjectsV2` 响应。
-pub fn parse_list_response(xml: &str) -> ListPage {
-    let doc = match roxmltree::Document::parse(xml) {
-        Ok(d) => d,
-        Err(_) => return ListPage::default(),
+fn parse_list_response(xml: &str) -> Result<ListPage, String> {
+    let doc = roxmltree::Document::parse(xml).map_err(|err| format!("S3 列举响应解析失败: {err}"))?;
+    let root = doc.root_element();
+    if root.tag_name().name() != "ListBucketResult" {
+        return Err("缺少 S3 ListBucketResult".into());
+    }
+    let truncated = match child_text(&root, "IsTruncated").as_deref() {
+        Some("true") => true,
+        Some("false") => false,
+        _ => return Err("S3 列举响应缺少有效的 IsTruncated".into()),
     };
     let mut page = ListPage::default();
 
-    for node in doc.descendants() {
+    for node in root.children().filter(|node| node.is_element()) {
         match node.tag_name().name() {
             "Contents" => {
-                let key = child_text(&node, "Key").unwrap_or_default();
-                if key.is_empty() {
-                    continue;
-                }
+                let key = child_text(&node, "Key").filter(|key| !key.is_empty()).ok_or("S3 对象缺少 Key")?;
                 page.objects.push(S3Object {
                     key,
                     size: child_text(&node, "Size")
@@ -586,7 +589,10 @@ pub fn parse_list_response(xml: &str) -> ListPage {
             _ => {}
         }
     }
-    page
+    if truncated != page.next_token.is_some() {
+        return Err("S3 列举分页未返回完整游标".into());
+    }
+    Ok(page)
 }
 
 fn child_text(node: &roxmltree::Node, name: &str) -> Option<String> {
@@ -594,6 +600,14 @@ fn child_text(node: &roxmltree::Node, name: &str) -> Option<String> {
         .find(|c| c.is_element() && c.tag_name().name() == name)
         .and_then(|c| c.text())
         .map(str::to_string)
+}
+
+#[cfg(test)]
+#[test]
+fn incomplete_s3_listing_cannot_become_an_empty_inventory() {
+    assert!(parse_list_response("<Error />").is_err());
+    assert!(parse_list_response("<ListBucketResult><IsTruncated>true</IsTruncated></ListBucketResult>").is_err());
+    assert!(parse_list_response("<ListBucketResult><IsTruncated>false</IsTruncated></ListBucketResult>").unwrap().objects.is_empty());
 }
 
 /// 抽取 S3 XML 错误里的 `Message`（失败提示更可读）。
@@ -615,14 +629,18 @@ pub fn list_all_objects_under(
     cfg: &S3Config,
     client: &reqwest::blocking::Client,
     prefix: &str,
+    control: &crate::source::scan::control::ScanControl,
 ) -> Result<Vec<S3Object>, String> {
     let mut out = Vec::new();
     let mut token: Option<String> = None;
+    let mut seen_tokens = std::collections::HashSet::new();
     loop {
+        control.check()?;
         let page = list_page(client, cfg, prefix, None, token.as_deref())?;
         out.extend(page.objects);
         match page.next_token {
-            Some(t) => token = Some(t),
+            Some(t) if seen_tokens.insert(t.clone()) => token = Some(t),
+            Some(_) => return Err("S3 分页游标重复".into()),
             None => break,
         }
     }
@@ -817,8 +835,9 @@ pub fn fetch_all_songs(
     existing_modified: Option<&HashMap<String, i64>>,
     progress: Option<crate::source::ScanProgress>,
     read_tags: bool,
+    control: &crate::source::scan::control::ScanControl,
 ) -> Result<Vec<ScannedSong>, String> {
-    scan_prefix(config, "", cover_cache, existing_modified, progress, read_tags)
+    scan_prefix_controlled(config, "", cover_cache, existing_modified, progress, read_tags, control)
 }
 
 /// 扫描指定目录前缀（相对 `cfg.prefix`，空串=库根）下的音频对象。
@@ -832,11 +851,24 @@ pub fn scan_prefix(
     progress: Option<crate::source::ScanProgress>,
     read_tags: bool,
 ) -> Result<Vec<ScannedSong>, String> {
+    scan_prefix_controlled(config, dir_prefix, cover_cache, existing_modified, progress, read_tags, &Default::default())
+}
+
+fn scan_prefix_controlled(
+    config: &StreamServerConfig,
+    dir_prefix: &str,
+    cover_cache: Option<&CoverCache>,
+    existing_modified: Option<&HashMap<String, i64>>,
+    progress: Option<crate::source::ScanProgress>,
+    read_tags: bool,
+    control: &crate::source::scan::control::ScanControl,
+) -> Result<Vec<ScannedSong>, String> {
     let cfg = S3Config::from_stream_config(config)?;
     let client = build_blocking_client_for(&cfg.endpoint)?;
 
     let prefix = normalize_dir_prefix(&cfg, dir_prefix);
-    let objects = list_all_objects_under(&cfg, &client, &prefix)?;
+    let objects = list_all_objects_under(&cfg, &client, &prefix, control)?;
+    control.check()?;
     let audio: Vec<S3Object> = objects.into_iter().filter(|o| is_audio_key(&o.key)).collect();
 
     let total = audio.len();
@@ -867,13 +899,14 @@ pub fn scan_prefix(
     let songs: Vec<ScannedSong> = audio
         .par_iter()
         .map(|o| {
+            control.check()?;
             let rel = cfg.relative_key(&o.key);
             // 增量：mtime 未变则跳过网络探测。
             if let (Some(modified), Some(existing)) = (o.last_modified, existing_modified) {
                 if existing.get(&rel) == Some(&modified) {
                     let mut s = crate::utils::webdav::fallback_song_with_modified(&rel, Some(modified));
                     s.file_size = o.size;
-                    return s;
+                    return Ok(s);
                 }
             }
             let mut song = match fetch_head_bytes(&client, &cfg, &o.key, METADATA_PROBE_BYTES) {
@@ -885,9 +918,9 @@ pub fn scan_prefix(
             if let Some(tx) = progress.as_ref() {
                 let _ = tx.send((n, total));
             }
-            song
+            Ok(song)
         })
-        .collect();
+        .collect::<Result<_, String>>()?;
 
     Ok(songs)
 }
@@ -1104,7 +1137,7 @@ mod tests {
   </Contents>
   <CommonPrefixes><Prefix>lib/sub/</Prefix></CommonPrefixes>
 </ListBucketResult>"#;
-        let page = parse_list_response(xml);
+        let page = parse_list_response(xml).unwrap();
         assert_eq!(page.objects.len(), 2);
         assert_eq!(page.objects[0].key, "lib/a.mp3");
         assert_eq!(page.objects[0].size, 1024);

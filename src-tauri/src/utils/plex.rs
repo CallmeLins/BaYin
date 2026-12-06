@@ -199,14 +199,18 @@ pub struct PlexSection {
 /// 不加过滤会把整个视频库当成音乐库去扫。
 pub fn parse_sections(xml: &str) -> Result<Vec<PlexSection>, String> {
     let doc = parse_doc(xml)?;
+    let container = doc.root_element();
+    if !container.has_tag_name("MediaContainer") {
+        return Err("Plex 音乐库响应缺少 <MediaContainer>".into());
+    }
     let mut out = Vec::new();
-    for node in doc.descendants().filter(|n| n.has_tag_name("Directory")) {
+    for node in container.children().filter(|node| node.has_tag_name("Directory")) {
         if node.attribute("type") != Some("artist") {
             continue;
         }
         let key = match node.attribute("key") {
             Some(k) if !k.trim().is_empty() => k.trim().to_string(),
-            _ => continue,
+            _ => return Err("Plex 音乐库分区缺少 key".into()),
         };
         out.push(PlexSection {
             key,
@@ -241,22 +245,33 @@ pub struct PlexTrack {
 /// 解析曲目页，返回 `(曲目, totalSize)`。
 ///
 /// `totalSize` 缺省时回退为 `size`，避免调用方误判为"还有下一页"而无限翻页。
-pub fn parse_tracks(xml: &str) -> Result<(Vec<PlexTrack>, u32), String> {
+#[cfg(test)]
+fn parse_tracks(xml: &str) -> Result<(Vec<PlexTrack>, u32), String> {
+    let (tracks, total) = parse_track_page(xml)?;
+    let total = total.unwrap_or(tracks.len() as u32);
+    Ok((tracks, total))
+}
+
+fn parse_track_page(xml: &str) -> Result<(Vec<PlexTrack>, Option<u32>), String> {
     let doc = parse_doc(xml)?;
     let container = doc
         .descendants()
         .find(|n| n.has_tag_name("MediaContainer"))
         .ok_or("Plex 响应缺少 <MediaContainer>")?;
 
-    let total = attr_u32(&container, "totalSize")
-        .or_else(|| attr_u32(&container, "size"))
-        .unwrap_or(0);
+    let total = container.attribute("totalSize").map(str::parse::<u32>)
+        .transpose().map_err(|err| format!("Plex 总数格式无效: {err}"))?;
 
-    let tracks = doc
-        .descendants()
+    let tracks: Vec<_> = container
+        .children()
         .filter(|n| n.has_tag_name("Track"))
         .map(parse_track_node)
         .collect();
+    if tracks.iter().any(|track| track.rating_key.trim().is_empty())
+        || attr_u32(&container, "size").is_some_and(|size| size as usize != tracks.len())
+    {
+        return Err("Plex 曲目响应不完整".into());
+    }
 
     Ok((tracks, total))
 }
@@ -450,33 +465,50 @@ pub fn music_sections(config: &StreamServerConfig) -> Result<Vec<PlexSection>, S
 pub fn fetch_section_tracks(
     config: &StreamServerConfig,
     section_key: &str,
+    control: &crate::source::scan::control::ScanControl,
 ) -> Result<Vec<PlexTrack>, String> {
     let base = base_url(config);
     let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
     let mut start: u32 = 0;
+    let mut expected_total = None;
 
     for _ in 0..MAX_PAGES {
+        control.check()?;
         let url = format!(
             "{base}/library/sections/{section_key}/all?type=10&sort=titleSort:asc\
              &X-Plex-Container-Start={start}&X-Plex-Container-Size={PAGE_SIZE}"
         );
         let body = get_text(config, &url)?;
-        let (page, total) = parse_tracks(&body)?;
+        let (page, total) = parse_track_page(&body)?;
+        if let Some(total) = total {
+            if *expected_total.get_or_insert(total) != total {
+                return Err("Plex 曲库总数在分页期间发生变化".into());
+            }
+        }
         let n = page.len() as u32;
+        if page.iter().any(|track| !seen.insert(track.rating_key.clone())) {
+            return Err("Plex 分页包含重复曲目".into());
+        }
         out.extend(page);
 
         start += n;
-        // 空页 / 已取满 / 不足一页 都视为结束。
-        if n == 0 || start >= total || n < PAGE_SIZE {
-            break;
+        if expected_total == Some(start) || (expected_total.is_none() && n == 0) {
+            return Ok(out);
+        }
+        if n == 0 || expected_total.is_some_and(|total| start > total) {
+            return Err("Plex 分页未返回完整曲库".into());
         }
     }
 
-    Ok(out)
+    Err("Plex 曲库超过分页上限".into())
 }
 
 /// 扫描全部音乐库。
-pub fn fetch_all_songs(config: &StreamServerConfig) -> Result<Vec<ScannedSong>, String> {
+pub fn fetch_all_songs(
+    config: &StreamServerConfig,
+    control: &crate::source::scan::control::ScanControl,
+) -> Result<Vec<ScannedSong>, String> {
     let token = token_of(config).ok_or("缺少 Plex 令牌，请先认证或粘贴令牌")?;
     let base = base_url(config);
     let sections = music_sections(config)?;
@@ -486,7 +518,7 @@ pub fn fetch_all_songs(config: &StreamServerConfig) -> Result<Vec<ScannedSong>, 
 
     let mut songs = Vec::new();
     for section in &sections {
-        for track in fetch_section_tracks(config, &section.key)? {
+        for track in fetch_section_tracks(config, &section.key, control)? {
             songs.push(to_scanned_song(&track, &base, Some(token)));
         }
     }
@@ -583,13 +615,12 @@ mod tests {
     }
 
     #[test]
-    fn sections_tolerate_empty_and_broken_xml() {
+    fn sections_distinguish_empty_from_incomplete() {
         let empty = r#"<MediaContainer size="0"></MediaContainer>"#;
         assert!(parse_sections(empty).unwrap().is_empty());
         assert!(parse_sections("not xml at all").is_err());
-        // 缺 key 的 Directory 直接跳过，不产生半条记录。
         let no_key = r#"<MediaContainer><Directory type="artist" title="x" /></MediaContainer>"#;
-        assert!(parse_sections(no_key).unwrap().is_empty());
+        assert!(parse_sections(no_key).is_err());
     }
 
     // ---------- 曲目解析 ----------

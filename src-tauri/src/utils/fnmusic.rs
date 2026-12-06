@@ -747,6 +747,7 @@ pub fn fetch_all_songs(
     _existing_modified: Option<&HashMap<String, i64>>,
     progress: Option<crate::source::ScanProgress>,
     read_tags: bool,
+    control: &crate::source::scan::control::ScanControl,
 ) -> Result<Vec<ScannedSong>, String> {
     let mut songs: Vec<ScannedSong> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
@@ -755,6 +756,7 @@ pub fn fetch_all_songs(
     let mut expected_total: Option<u64> = None;
 
     for page_index in 0..MAX_PAGES {
+        control.check()?;
         let result = fetch_page(config, page, PAGE_SIZE)?;
 
         let total = result
@@ -789,6 +791,7 @@ pub fn fetch_all_songs(
             if let Some(mut song) = track.to_scanned_song() {
                 // 封面按需下载：只有深度扫描（read_tags）才付出全库拉封面的代价。
                 if read_tags {
+                    control.check()?;
                     if let (Some(cache), Some((cover_id, revision))) = (cover_cache, track.cover_ref())
                     {
                         if let Ok(bytes) = fetch_cover(config, &cover_id, revision) {

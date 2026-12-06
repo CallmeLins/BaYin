@@ -698,6 +698,7 @@ pub fn to_scanned_song(entry: &DidlEntry) -> Option<ScannedSong> {
 pub fn fetch_all_songs(
     config: &StreamServerConfig,
     progress: Option<crate::source::ScanProgress>,
+    control: &crate::source::scan::control::ScanControl,
 ) -> Result<Vec<ScannedSong>, String> {
     let root = root_object_id(config);
     let mut queue = vec![root];
@@ -709,7 +710,10 @@ pub fn fetch_all_songs(
         if visited > MAX_CONTAINERS {
             return Err(format!("UPnP 扫描未完成：容器数超过 {MAX_CONTAINERS}"));
         }
-        let entries = browse_all(config, &container)?;
+        let entries = collect_browse_pages(|start| {
+            control.check()?;
+            browse(config, &container, start, BROWSE_PAGE)
+        })?;
         for entry in entries {
             if entry.is_container {
                 queue.push(entry.id.clone());

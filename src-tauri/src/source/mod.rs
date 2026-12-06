@@ -92,6 +92,7 @@ pub trait SourceConnector: Send + Sync + 'static {
         progress: Option<ScanProgress>,
         read_tags: bool,
         checkpoint: Option<std::sync::Arc<scan::checkpoint::ScanCheckpoint>>,
+        control: &scan::control::ScanControl,
     ) -> Result<Vec<ScannedSong>, String>;
 
     // ---------- 播放 ----------
@@ -311,8 +312,9 @@ impl SourceConnector for SubsonicConnector {
         _progress: Option<ScanProgress>,
         _read_tags: bool,
         _checkpoint: Option<std::sync::Arc<scan::checkpoint::ScanCheckpoint>>,
+        control: &scan::control::ScanControl,
     ) -> Result<Vec<ScannedSong>, String> {
-        pollster::block_on(subsonic::fetch_all_songs(config))
+        pollster::block_on(subsonic::fetch_all_songs(config, control))
     }
     fn get_stream_url(&self, config: &StreamServerConfig, song_id: &str) -> String {
         subsonic::get_stream_url(config, song_id)
@@ -351,6 +353,7 @@ impl SourceConnector for WebdavConnector {
         progress: Option<ScanProgress>,
         read_tags: bool,
         checkpoint: Option<std::sync::Arc<scan::checkpoint::ScanCheckpoint>>,
+        control: &scan::control::ScanControl,
     ) -> Result<Vec<ScannedSong>, String> {
         webdav::fetch_all_songs(
             config,
@@ -359,6 +362,7 @@ impl SourceConnector for WebdavConnector {
             progress,
             read_tags,
             checkpoint.as_deref(),
+            control,
         )
     }
     fn get_stream_url(&self, config: &StreamServerConfig, song_id: &str) -> String {
@@ -484,8 +488,9 @@ impl SourceConnector for JellyfinConnector {
         _progress: Option<ScanProgress>,
         _read_tags: bool,
         _checkpoint: Option<std::sync::Arc<scan::checkpoint::ScanCheckpoint>>,
+        control: &scan::control::ScanControl,
     ) -> Result<Vec<ScannedSong>, String> {
-        pollster::block_on(jellyfin::fetch_all_songs(config))
+        pollster::block_on(jellyfin::fetch_all_songs(config, control))
     }
     fn get_stream_url(&self, config: &StreamServerConfig, song_id: &str) -> String {
         jellyfin::get_stream_url(config, song_id)
@@ -524,8 +529,9 @@ impl SourceConnector for S3Connector {
         progress: Option<ScanProgress>,
         read_tags: bool,
         _checkpoint: Option<std::sync::Arc<scan::checkpoint::ScanCheckpoint>>,
+        control: &scan::control::ScanControl,
     ) -> Result<Vec<ScannedSong>, String> {
-        s3::fetch_all_songs(config, cover_cache, existing_modified, progress, read_tags)
+        s3::fetch_all_songs(config, cover_cache, existing_modified, progress, read_tags, control)
     }
     fn get_stream_url(&self, config: &StreamServerConfig, song_id: &str) -> String {
         match s3::S3Config::from_stream_config(config).and_then(|c| s3::presign_get_url(&c, song_id))
@@ -622,8 +628,9 @@ impl SourceConnector for UpnpConnector {
         progress: Option<ScanProgress>,
         _read_tags: bool,
         _checkpoint: Option<std::sync::Arc<scan::checkpoint::ScanCheckpoint>>,
+        control: &scan::control::ScanControl,
     ) -> Result<Vec<ScannedSong>, String> {
-        upnp::fetch_all_songs(config, progress)
+        upnp::fetch_all_songs(config, progress, control)
     }
     fn get_stream_url(&self, _config: &StreamServerConfig, song_id: &str) -> String {
         // 库内 song_id 就是 DLNA 的资源直链，播放时原样交给 HTTP 引擎。
@@ -701,8 +708,9 @@ impl SourceConnector for FtpConnector {
         progress: Option<ScanProgress>,
         read_tags: bool,
         _checkpoint: Option<std::sync::Arc<scan::checkpoint::ScanCheckpoint>>,
+        control: &scan::control::ScanControl,
     ) -> Result<Vec<ScannedSong>, String> {
-        ftp::fetch_all_songs(config, cover_cache, existing_modified, progress, read_tags)
+        ftp::fetch_all_songs(config, cover_cache, existing_modified, progress, read_tags, control)
     }
     fn get_stream_url(&self, config: &StreamServerConfig, song_id: &str) -> String {
         match bridge::register(config, song_id) {
@@ -815,8 +823,9 @@ impl SourceConnector for LocalConnector {
         progress: Option<ScanProgress>,
         read_tags: bool,
         _checkpoint: Option<std::sync::Arc<scan::checkpoint::ScanCheckpoint>>,
+        control: &scan::control::ScanControl,
     ) -> Result<Vec<ScannedSong>, String> {
-        localfs::fetch_all_songs(config, cover_cache, existing_modified, progress, read_tags)
+        localfs::fetch_all_songs(config, cover_cache, existing_modified, progress, read_tags, control)
     }
     fn get_stream_url(&self, config: &StreamServerConfig, song_id: &str) -> String {
         // 本地文件无需桥接：`AudioDecoder` 直接 `File::open`，且 `File` 天然可 seek。
@@ -913,8 +922,9 @@ impl SourceConnector for PlexConnector {
         _progress: Option<ScanProgress>,
         _read_tags: bool,
         _checkpoint: Option<std::sync::Arc<scan::checkpoint::ScanCheckpoint>>,
+        control: &scan::control::ScanControl,
     ) -> Result<Vec<ScannedSong>, String> {
-        plex::fetch_all_songs(config)
+        plex::fetch_all_songs(config, control)
     }
     fn get_stream_url(&self, config: &StreamServerConfig, song_id: &str) -> String {
         plex::get_stream_url(config, song_id)
@@ -952,8 +962,9 @@ impl SourceConnector for FnMusicConnector {
         progress: Option<ScanProgress>,
         read_tags: bool,
         _checkpoint: Option<std::sync::Arc<scan::checkpoint::ScanCheckpoint>>,
+        control: &scan::control::ScanControl,
     ) -> Result<Vec<ScannedSong>, String> {
-        fnmusic::fetch_all_songs(config, cover_cache, existing_modified, progress, read_tags)
+        fnmusic::fetch_all_songs(config, cover_cache, existing_modified, progress, read_tags, control)
     }
     fn get_stream_url(&self, config: &StreamServerConfig, song_id: &str) -> String {
         fnmusic::get_stream_url(config, song_id)
@@ -1000,8 +1011,9 @@ impl SourceConnector for DaoLiYuConnector {
         progress: Option<ScanProgress>,
         read_tags: bool,
         _checkpoint: Option<std::sync::Arc<scan::checkpoint::ScanCheckpoint>>,
+        control: &scan::control::ScanControl,
     ) -> Result<Vec<ScannedSong>, String> {
-        daoliyu::fetch_all_songs(config, cover_cache, existing_modified, progress, read_tags)
+        daoliyu::fetch_all_songs(config, cover_cache, existing_modified, progress, read_tags, control)
     }
     fn get_stream_url(&self, config: &StreamServerConfig, song_id: &str) -> String {
         daoliyu::get_stream_url(config, song_id)

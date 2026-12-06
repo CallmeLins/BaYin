@@ -530,6 +530,7 @@ pub fn fetch_all_songs(
     _existing_modified: Option<&HashMap<String, i64>>,
     progress: Option<crate::source::ScanProgress>,
     _read_tags: bool,
+    control: &crate::source::scan::control::ScanControl,
 ) -> Result<Vec<ScannedSong>, String> {
     let mut songs: Vec<ScannedSong> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
@@ -537,6 +538,7 @@ pub fn fetch_all_songs(
     let mut expected_total: Option<u64> = None;
 
     for page_index in 0..MAX_PAGES {
+        control.check()?;
         let page = fetch_page(config, skip, PAGE_SIZE)?;
 
         if let Some(total) = expected_total {

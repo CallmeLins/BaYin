@@ -3,7 +3,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use rayon::prelude::*;
@@ -15,8 +15,48 @@ use crate::db::{self, DbState, SongInput};
 use crate::models::{
     LocalScanOptions, ScanMode, ScanPhase, ScanProgress, ScanResult, StreamScanOptions,
 };
+use crate::source::scan::control::ScanControl;
 use crate::utils::audio::{is_audio_file, read_metadata_with_mtime};
 use crate::utils::cover::extract_and_cache_cover;
+
+#[derive(Default)]
+pub struct ManualScanState(Mutex<Option<(String, ScanControl)>>);
+
+impl ManualScanState {
+    fn control(&self, id: Option<&str>) -> Result<ScanControl, String> {
+        let active = self.0.lock().map_err(|err| err.to_string())?;
+        match (id, active.as_ref()) {
+            (Some(id), Some((active_id, control))) if id == active_id => Ok(control.clone()),
+            (None, None) => Ok(ScanControl::default()),
+            _ => Err("scan session is not available".into()),
+        }
+    }
+}
+
+#[tauri::command]
+pub fn begin_manual_scan(state: State<'_, ManualScanState>, scan_id: String) -> Result<(), String> {
+    let mut active = state.0.lock().map_err(|err| err.to_string())?;
+    if active.is_some() {
+        return Err("another scan is still running".into());
+    }
+    *active = Some((scan_id, ScanControl::default()));
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn cancel_manual_scan(state: State<'_, ManualScanState>, scan_id: String) -> Result<(), String> {
+    state.control(Some(&scan_id))?.cancel();
+    Ok(())
+}
+
+#[tauri::command]
+pub fn end_manual_scan(state: State<'_, ManualScanState>, scan_id: String) -> Result<(), String> {
+    let mut active = state.0.lock().map_err(|err| err.to_string())?;
+    if active.as_ref().is_some_and(|(id, _)| *id == scan_id) {
+        *active = None;
+    }
+    Ok(())
+}
 
 /// Emit scan progress event
 fn emit_progress(app: &AppHandle, progress: &ScanProgress) {
@@ -27,10 +67,23 @@ fn emit_progress(app: &AppHandle, progress: &ScanProgress) {
 #[tauri::command]
 pub async fn scan_local_to_db(
     app: AppHandle,
-    db: State<'_, DbState>,
-    cover_cache: State<'_, CoverCacheState>,
     options: LocalScanOptions,
+    scan_id: Option<String>,
 ) -> Result<ScanResult, String> {
+    let control = app.state::<ManualScanState>().control(scan_id.as_deref())?;
+    tauri::async_runtime::spawn_blocking(move || scan_local_blocking(&app, options, &control))
+        .await
+        .map_err(|err| format!("本地扫描任务失败: {err}"))?
+}
+
+fn scan_local_blocking(
+    app: &AppHandle,
+    options: LocalScanOptions,
+    control: &ScanControl,
+) -> Result<ScanResult, String> {
+    control.check()?;
+    let db = app.state::<DbState>();
+    let cover_cache = app.state::<CoverCacheState>();
     let start_time = Instant::now();
     let min_duration = options.min_duration.unwrap_or(0.0);
     validate_local_roots(&options.directories)?;
@@ -89,6 +142,7 @@ pub async fn scan_local_to_db(
             // 复用断点清单前先确认每个文件仍存在、仍是音频，剔除失效项。
             let live: Vec<PathBuf> = paths
                 .into_iter()
+                .take_while(|_| control.check().is_ok())
                 .filter(|p| p.is_file() && is_audio_file(p))
                 .collect();
             emit_progress(
@@ -117,7 +171,7 @@ pub async fn scan_local_to_db(
                 },
             );
 
-            let collected = collect_local_audio_paths(&options.directories)?;
+            let collected = collect_local_audio_paths(&options.directories, control)?;
 
             // 收集完成后立即落库一份断点：若后续阶段被中断，下次可从此复用。
             // 用 BTreeSet 序列化保证内容稳定、可去重。
@@ -141,6 +195,7 @@ pub async fn scan_local_to_db(
         }
     };
 
+    control.check()?;
     let total_files = audio_paths.len();
     let inventory: HashSet<String> = audio_paths.iter().map(|path| path.to_string_lossy().into_owned()).collect();
 
@@ -176,6 +231,7 @@ pub async fn scan_local_to_db(
             // Filter to only files that are new or modified
             files_to_scan = audio_paths
                 .into_iter()
+                .take_while(|_| control.check().is_ok())
                 .filter(|path| {
                     let path_str = path.to_string_lossy().to_string();
                     match existing_files.get(&path_str) {
@@ -211,6 +267,7 @@ pub async fn scan_local_to_db(
         }
     }
 
+    control.check()?;
     let files_to_process = files_to_scan.len();
 
     // Phase 3: Read metadata in parallel
@@ -233,6 +290,7 @@ pub async fn scan_local_to_db(
     let songs: Vec<SongInput> = files_to_scan
         .par_iter()
         .filter_map(|path| {
+            control.check().ok()?;
             let result = read_metadata_with_mtime(path);
             let processed = processed_count.fetch_add(1, Ordering::Relaxed) + 1;
 
@@ -292,11 +350,12 @@ pub async fn scan_local_to_db(
         })
         .collect();
 
+    control.check()?;
     let errors = error_count.load(Ordering::Relaxed);
     validate_local_roots(&options.directories)?;
     let can_remove = errors == 0
         && (!resumed || {
-            let fresh = collect_local_audio_paths(&options.directories)?;
+            let fresh = collect_local_audio_paths(&options.directories, control)?;
             fresh.iter().map(|path| path.to_string_lossy().into_owned()).collect::<HashSet<_>>() == inventory
         });
 
@@ -315,6 +374,7 @@ pub async fn scan_local_to_db(
 
     let (added_count, updated_count, removed_count, total_songs) = {
         let mut conn = db.0.lock().map_err(|e| e.to_string())?;
+        control.check()?;
         let existing = db::songs::get_all_songs(&conn).map_err(|err| err.to_string())?;
         let existing_paths: HashSet<_> = existing.iter().filter(|song| song.source_type == "local")
             .map(|song| song.file_path.as_str()).collect();
@@ -336,7 +396,7 @@ pub async fn scan_local_to_db(
                     errors,
                 },
             );
-        }).map_err(|err| err.to_string())?;
+        }, control).map_err(|err| err.to_string())?;
         let total = db::songs::get_song_count_by_source(&conn, "local").map_err(|err| err.to_string())? as usize;
         (songs.len() - updated_count, updated_count, removed_count, total)
     };
@@ -388,12 +448,13 @@ fn validate_local_roots(directories: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-fn collect_local_audio_paths(directories: &[String]) -> Result<Vec<PathBuf>, String> {
+fn collect_local_audio_paths(directories: &[String], control: &ScanControl) -> Result<Vec<PathBuf>, String> {
     validate_local_roots(directories)?;
     let mut seen = HashSet::new();
     let mut paths = Vec::new();
     for directory in directories {
         for entry in WalkDir::new(directory).follow_links(true) {
+            control.check()?;
             let entry = entry.map_err(|err| format!("音乐目录扫描未完成: {err}"))?;
             if entry.file_type().is_file() && is_audio_file(entry.path()) && seen.insert(entry.path().to_path_buf()) {
                 paths.push(entry.into_path());
@@ -430,7 +491,10 @@ pub async fn scan_stream_to_db(
     db: State<'_, DbState>,
     cover_cache: State<'_, CoverCacheState>,
     options: StreamScanOptions,
+    scan_id: Option<String>,
 ) -> Result<ScanResult, String> {
+    let control = app.state::<ManualScanState>().control(scan_id.as_deref())?;
+    control.check()?;
     let start_time = Instant::now();
 
     emit_progress(
@@ -480,6 +544,7 @@ pub async fn scan_stream_to_db(
     let mut stream_failures = Vec::new();
 
     for server in &servers {
+        control.check()?;
         emit_progress(
             &app,
             &ScanProgress {
@@ -523,8 +588,8 @@ pub async fn scan_stream_to_db(
                 .map_err(|e| e.to_string())?
         };
         let existing_modified: std::collections::HashMap<String, i64> = existing_metadata
-            .iter()
-            .filter_map(|(id, meta)| meta.file_modified.map(|m| (id.clone(), m)))
+            .values()
+            .filter_map(db::songs::StreamSongMeta::known_remote_revision)
             .collect();
 
         // 先取出封面缓存 Arc 并释放锁，避免非 Send 的 MutexGuard 跨越 await
@@ -551,15 +616,19 @@ pub async fn scan_stream_to_db(
         });
 
         // Fetch songs from server
-        let stream_songs = match crate::commands::streaming::fetch_stream_songs_internal(
+        let fetched = crate::commands::streaming::fetch_stream_songs_internal(
             &config,
             Some(cache_arc.clone()),
             Some(&existing_modified),
             Some(progress_tx),
             options.read_tags.unwrap_or(false),
             checkpoint.clone(),
+            control.clone(),
         )
-        .await {
+        .await;
+        let _ = progress_task.await;
+        control.check()?;
+        let stream_songs = match fetched {
             Ok(songs) => songs,
             Err(e) => {
                 total_errors += 1;
@@ -569,8 +638,6 @@ pub async fn scan_stream_to_db(
                 continue;
             }
         };
-        // 扫描结束：结束进度转发任务
-        progress_task.abort();
 
         // Preserve existing cached covers for this server.
         let existing_cover_hashes = {
@@ -588,7 +655,7 @@ pub async fn scan_stream_to_db(
                 // 增量同步：文件未变化时复用库内已有标签（WebDAV 探测被跳过）
                 let existing = existing_metadata
                     .get(&id)
-                    .filter(|meta| same_file_revision(meta.file_modified, s.file_modified));
+                    .filter(|meta| s.duration <= 0.0 && same_file_revision(meta.file_modified, s.file_modified));
                 let (title, artist, album, duration) = if let Some(meta) = existing {
                     (
                         meta.title.clone(),
@@ -645,19 +712,28 @@ pub async fn scan_stream_to_db(
         let added_in_batch = song_inputs.len() - updated_in_batch;
 
         // Save to database
-        {
-            let mut conn = db.0.lock().map_err(|e| e.to_string())?;
-            match db::songs::sync_stream_songs(&mut conn, &server.id, &song_inputs) {
-                Ok(removed) => total_removed += removed,
-                Err(e) => {
-                    total_errors += 1;
-                    stream_failures.push(format!("{}: 曲库写入失败: {e}", server.server_name));
-                    continue;
-                }
+        let save_app = app.clone();
+        let save_server_id = server.id.clone();
+        let save_control = control.clone();
+        let saved = tauri::async_runtime::spawn_blocking(move || {
+            let db = save_app.state::<DbState>();
+            let mut conn = db.0.lock().map_err(|err| err.to_string())?;
+            save_control.check()?;
+            db::songs::sync_stream_songs(&mut conn, &save_server_id, &song_inputs, &save_control)
+                .map_err(|err| err.to_string())
+        }).await.map_err(|err| err.to_string())?;
+        match saved {
+            Ok(removed) => total_removed += removed,
+            Err(err) => {
+                control.check()?;
+                total_errors += 1;
+                stream_failures.push(format!("{}: 曲库写入失败: {err}", server.server_name));
+                continue;
             }
-            total_added += added_in_batch;
-            total_updated += updated_in_batch;
         }
+        total_added += added_in_batch;
+        total_updated += updated_in_batch;
+        let _ = app.emit("library-updated", ());
 
         // 数据已落库，这份断点才真正失去意义（落库前崩溃仍可续扫）。
         if let Some(cp) = &checkpoint {
@@ -677,21 +753,24 @@ pub async fn scan_stream_to_db(
         );
 
         // 快速扫描后自动后台补全文件型来源（WebDAV / S3 等）的元数据（不阻塞扫描返回）
-        if crate::source::supports(&config, crate::source::SourceCapabilities::BROWSE) {
+        if control.check().is_ok() && crate::source::supports(&config, crate::source::SourceCapabilities::BROWSE) {
             let backfill_app = app.clone();
             let backfill_server_id = server.id.clone();
+            let backfill_control = control.clone();
             let _ = tauri::async_runtime::spawn(async move {
                 let db_state = backfill_app.state::<DbState>();
                 let cover_state = backfill_app.state::<CoverCacheState>();
-                match crate::commands::streaming::webdav_backfill_metadata(
+                match crate::commands::streaming::backfill_metadata(
                     backfill_app.clone(),
                     db_state,
                     cover_state,
                     backfill_server_id,
+                    backfill_control,
                 )
                 .await
                 {
                     Ok(n) => log::info!("[WebDAV] 后台补全标签 {n} 首"),
+                    Err(e) if e == "scan_cancelled" => {},
                     Err(e) => log::warn!("[WebDAV] 后台补全标签失败: {e}"),
                 }
             });
@@ -699,6 +778,7 @@ pub async fn scan_stream_to_db(
     }
 
     // Get final count
+    control.check()?;
     let total_songs = {
         let conn = db.0.lock().map_err(|e| e.to_string())?;
         db::songs::get_song_count_by_source(&conn, "stream").map_err(|e| e.to_string())? as usize
@@ -739,16 +819,19 @@ fn same_file_revision(previous: Option<i64>, current: Option<i64>) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{collect_local_audio_paths, same_file_revision};
+    use super::{collect_local_audio_paths, same_file_revision, ScanControl};
 
     #[test]
     fn a_missing_scan_root_does_not_produce_an_empty_inventory() {
         let directory = std::env::temp_dir().join(format!("bayin-local-scan-{:032x}", rand::random::<u128>()));
         std::fs::create_dir(&directory).unwrap();
         let root = directory.to_string_lossy().into_owned();
-        assert!(collect_local_audio_paths(&[root.clone()]).unwrap().is_empty());
+        let control = ScanControl::default();
+        assert!(collect_local_audio_paths(&[root.clone()], &control).unwrap().is_empty());
         let missing = directory.join("not-mounted").to_string_lossy().into_owned();
-        assert!(collect_local_audio_paths(&[root, missing]).is_err());
+        assert!(collect_local_audio_paths(&[root.clone(), missing], &control).is_err());
+        control.cancel();
+        assert_eq!(collect_local_audio_paths(&[root], &control).unwrap_err(), "scan_cancelled");
         std::fs::remove_dir(directory).unwrap();
     }
 

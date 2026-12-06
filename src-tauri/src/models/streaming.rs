@@ -247,61 +247,6 @@ pub struct SubsonicError {
 #[derive(Debug, Deserialize)]
 pub struct PingResponse {}
 
-/// 搜索响应
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct GetAlbumList2Response {
-    pub album_list2: Option<SubsonicAlbumList2>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SubsonicAlbumList2 {
-    pub album: Option<OneOrMany<SubsonicAlbumSummary>>,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SubsonicAlbumSummary {
-    pub id: String,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct GetArtistsResponse {
-    pub artists: Option<SubsonicArtists>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SubsonicArtists {
-    pub index: Option<OneOrMany<SubsonicArtistIndex>>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SubsonicArtistIndex {
-    pub artist: Option<OneOrMany<SubsonicArtistSummary>>,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SubsonicArtistSummary {
-    pub id: String,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct GetArtistResponse {
-    pub artist: Option<SubsonicArtistDetail>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SubsonicArtistDetail {
-    pub album: Option<OneOrMany<SubsonicAlbumSummary>>,
-}
-
 /// Subsonic 歌曲信息
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]

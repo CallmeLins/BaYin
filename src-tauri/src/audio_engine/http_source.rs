@@ -518,11 +518,23 @@ impl HttpStreamSource {
 
     /// Abort current download, handle seek by either reusing cache or making a new Range request.
     fn reopen_from(&mut self, offset: u64) -> io::Result<()> {
-        // Collect info from old buffer
+        let result = self.replace_download(offset);
+        if let Err(err) = &result {
+            let (lock, cvar) = &*self.buf;
+            let mut buf = safe_lock(lock, "stream_buffer");
+            buf.error = Some(err.to_string());
+            buf.done = true;
+            cvar.notify_all();
+        }
+        result
+    }
+
+    fn replace_download(&mut self, offset: u64) -> io::Result<()> {
         let (can_use_cache, old_segment_start, old_downloaded_end, old_done, old_cache_path): (bool, u64, u64, bool, Option<String>) = {
-            let buf = safe_lock(&self.buf.0, "stream_buffer");
+            let mut buf = safe_lock(&self.buf.0, "stream_buffer");
+            buf.abort = true;
             (
-                offset >= buf.segment_start && offset < buf.downloaded_end,
+                buf.error.is_none() && buf.cache_path.is_some() && offset >= buf.segment_start && offset < buf.downloaded_end,
                 buf.segment_start,
                 buf.downloaded_end,
                 buf.done,
@@ -530,23 +542,11 @@ impl HttpStreamSource {
             )
         };
 
-        // Signal abort and join download thread
-        {
-            let mut buf = safe_lock(&self.buf.0, "stream_buffer");
-            buf.abort = true;
-        }
         if let Some(handle) = self._download_thread.take() {
             let _ = handle.join();
         }
 
         if can_use_cache {
-            // Prevent old buffer Drop from deleting the cache file we're reusing
-            {
-                let mut old_buf = safe_lock(&self.buf.0, "stream_buffer");
-                old_buf.cache_file.take();
-                old_buf.cache_path.take();
-            }
-
             let path = old_cache_path
                 .ok_or_else(|| io::Error::new(io::ErrorKind::Other, "missing cache path"))?;
 
@@ -563,7 +563,7 @@ impl HttpStreamSource {
                     segment_start: old_segment_start,
                     downloaded_end: old_downloaded_end,
                     cache_file: Some(read_file),
-                    cache_path: Some(path.clone()),
+                    cache_path: None,
                     done: old_done,
                     error: None,
                     abort: false,
@@ -586,9 +586,11 @@ impl HttpStreamSource {
                     return Err(io::Error::other("Invalid response to audio resume request"));
                 } else {
                     let append_file = std::fs::OpenOptions::new()
+                        .write(true)
                         .append(true)
                         .open(&path)
                         .map_err(|err| io::Error::other(format!("Failed to open cache for append: {err}")))?;
+                    append_file.set_len(old_downloaded_end - old_segment_start)?;
                     Some(Self::spawn_download(
                         shared.clone(),
                         resp,
@@ -602,6 +604,8 @@ impl HttpStreamSource {
                 None
             };
 
+            safe_lock(&self.buf.0, "stream_buffer").cache_path.take();
+            safe_lock(&shared.0, "stream_buffer").cache_path = Some(path);
             self.buf = shared;
             self._download_thread = handle;
             return Ok(());
@@ -692,7 +696,7 @@ impl HttpStreamSource {
 
 impl Read for HttpStreamSource {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        if self.content_length > 0 && self.position >= self.content_length {
+        if buf.is_empty() || (self.content_length > 0 && self.position >= self.content_length) {
             return Ok(0);
         }
 
@@ -700,6 +704,12 @@ impl Read for HttpStreamSource {
             let shared = self.buf.clone();
             let (lock, cvar) = &*shared;
             let mut stream_buf = safe_lock(&lock, "stream_buffer");
+
+            if stream_buf.abort {
+                if let Some(ref error) = stream_buf.error {
+                    return Err(io::Error::other(error.clone()));
+                }
+            }
 
             // Position before our segment — need reopen
             if self.position < stream_buf.segment_start {
@@ -724,9 +734,6 @@ impl Read for HttpStreamSource {
             if self.position >= buf_end {
                 if self.position >= stream_buf.downloaded_end {
                     // Need to wait for download
-                    if stream_buf.done {
-                        return Ok(0);
-                    }
                     while self.position >= stream_buf.data_start + stream_buf.data.len() as u64
                         && !stream_buf.done
                         && stream_buf.error.is_none()
@@ -769,8 +776,11 @@ impl Seek for HttpStreamSource {
                     // Unknown length, wait for download to finish
                     let (lock, cvar) = &*self.buf;
                     let mut buf = safe_lock(&lock, "stream_buffer");
-                    while !buf.done {
+                    while !buf.done && buf.error.is_none() {
                         buf = safe_wait(&cvar, buf, "stream_buffer");
+                    }
+                    if let Some(ref error) = buf.error {
+                        return Err(io::Error::other(error.clone()));
                     }
                     (buf.downloaded_end) as i64 + offset
                 }
@@ -787,18 +797,21 @@ impl Seek for HttpStreamSource {
 
         let new_pos = new_pos as u64;
 
-        let (segment_start, downloaded_end, is_done, buf_start, buf_end) = {
+        let (segment_start, downloaded_end, is_done, failed_seek, buf_start, buf_end) = {
             let buf = safe_lock(&self.buf.0, "stream_buffer");
             (
                 buf.segment_start,
                 buf.downloaded_end,
                 buf.done,
+                buf.abort && buf.error.is_some(),
                 buf.data_start,
                 buf.data_start + buf.data.len() as u64,
             )
         };
 
-        if new_pos >= buf_start && new_pos < buf_end {
+        if failed_seek && (self.content_length == 0 || new_pos < self.content_length) {
+            self.reopen_from(new_pos)?;
+        } else if new_pos >= buf_start && new_pos < buf_end {
             // Within current window — no I/O needed
         } else if new_pos >= segment_start && new_pos < downloaded_end {
             // Within downloaded range — shift window from cache
@@ -873,6 +886,39 @@ mod tests {
     #[test]
     fn malformed_total_is_none() {
         assert_eq!(content_range_total(&headers_with("garbage")), None);
+    }
+
+    #[test]
+    fn failed_range_seek_leaves_no_orphaned_reader() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/track", listener.local_addr().unwrap());
+        let server = thread::spawn(move || {
+            use std::io::BufRead;
+            let (mut socket, _) = listener.accept().unwrap();
+            let request: Vec<_> = io::BufReader::new(&mut socket).lines()
+                .map(Result::unwrap).take_while(|line| !line.is_empty()).collect();
+            assert!(request.iter().any(|line| line.to_ascii_lowercase().starts_with("range: bytes=")));
+            socket.write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+        });
+        let mut source = HttpStreamSource {
+            url,
+            client: reqwest::blocking::Client::builder().timeout(std::time::Duration::from_secs(2)).build().unwrap(),
+            buf: Arc::new((Mutex::new(StreamBuffer {
+                data: Vec::new(), data_start: 0, segment_start: 0, downloaded_end: 0,
+                cache_path: None, cache_file: None, done: false, error: None, abort: false,
+            }), Condvar::new())),
+            position: 0, content_length: 0, _download_thread: None, cache_key: None, revision: None,
+        };
+        assert!(source.seek(SeekFrom::Start(2 * PRE_BUFFER as u64)).is_err());
+        assert!(safe_lock(&source.buf.0, "stream_buffer").done);
+        let (sender, receiver) = std::sync::mpsc::channel();
+        thread::spawn(move || {
+            let read = source.read(&mut [0]).is_err();
+            let seek = source.seek(SeekFrom::End(0)).is_err();
+            sender.send((read, seek)).unwrap();
+        });
+        assert_eq!(receiver.recv_timeout(std::time::Duration::from_secs(2)).unwrap(), (true, true));
+        server.join().unwrap();
     }
 
     #[test]

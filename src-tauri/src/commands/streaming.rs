@@ -6,6 +6,7 @@ use crate::commands::CoverCacheState;
 use crate::db::{self, DbState};
 use crate::models::{ConnectionTestResult, ScannedSong, StreamServerConfig};
 use crate::source;
+use crate::source::scan::control::ScanControl;
 use crate::utils::{jellyfin, subsonic, webdav};
 
 // ============ 内部函数（供其他模块调用） ============
@@ -24,6 +25,7 @@ pub async fn fetch_stream_songs_internal(
     progress: Option<std::sync::mpsc::Sender<(usize, usize)>>,
     read_tags: bool,
     checkpoint: Option<std::sync::Arc<source::scan::checkpoint::ScanCheckpoint>>,
+    control: ScanControl,
 ) -> Result<Vec<ScannedSong>, String> {
     // 连接器 trait 是同步的（内部 pollster 桥接既有 async utils），
     // 这里放入阻塞线程避免阻塞 async 运行时。
@@ -37,6 +39,7 @@ pub async fn fetch_stream_songs_internal(
             progress,
             read_tags,
             checkpoint,
+            &control,
         )
     })
     .await
@@ -80,7 +83,7 @@ pub async fn fetch_stream_songs(
     cover_cache: State<'_, CoverCacheState>,
 ) -> Result<Vec<ScannedSong>, String> {
     let cache = cover_cache.0.lock().map_err(|e| e.to_string())?.clone_arc();
-    fetch_stream_songs_internal(&config, Some(cache), None, None, false, None).await
+    fetch_stream_songs_internal(&config, Some(cache), None, None, false, None, ScanControl::default()).await
 }
 
 /// 获取流媒体歌曲的流 URL
@@ -398,6 +401,17 @@ pub async fn webdav_backfill_metadata(
     cover_cache: State<'_, CoverCacheState>,
     server_id: String,
 ) -> Result<usize, String> {
+    backfill_metadata(app, db, cover_cache, server_id, ScanControl::default()).await
+}
+
+pub(crate) async fn backfill_metadata(
+    app: tauri::AppHandle,
+    db: State<'_, DbState>,
+    cover_cache: State<'_, CoverCacheState>,
+    server_id: String,
+    control: ScanControl,
+) -> Result<usize, String> {
+    control.check()?;
     let config = load_stream_config(&db, &server_id)?;
     if !source::supports(&config, source::SourceCapabilities::BROWSE) {
         return Ok(0);
@@ -430,37 +444,43 @@ pub async fn webdav_backfill_metadata(
     let cfg = config.clone();
     let pacer = std::sync::Arc::new(source::throttle::Pacer::new(policy.interval_ms));
     let threads = policy.threads();
+    let probe_control = control.clone();
     let results = tauri::async_runtime::spawn_blocking(move || {
         use rayon::prelude::*;
         let pool = rayon::ThreadPoolBuilder::new()
             .num_threads(threads)
             .build()
             .map_err(|e| e.to_string())?;
-        let results: Vec<(String, Option<crate::models::ScannedSong>)> = pool.install(|| {
+        let results = pool.install(|| {
             pending
                 .par_iter()
-                .map(|(id, url)| {
+                .map(|(id, url, modified)| {
                     // 全局最小间隔：无论多大并发，总请求速率不超过 1 / interval。
                     pacer.acquire();
-                    (id.clone(), source::probe_metadata(&cfg, Some(&cache_arc), url))
+                    probe_control.check()?;
+                    Ok((id.clone(), *modified, source::probe_metadata(&cfg, Some(&cache_arc), url)))
                 })
-                .collect()
+                .collect::<Result<Vec<_>, String>>()
         });
-        Ok::<_, String>(results)
+        results
     })
     .await
     .map_err(|e| e.to_string())??;
 
     let mut updated = 0;
     {
-        let conn = db.0.lock().map_err(|e| e.to_string())?;
-        for (id, song) in &results {
-            if let Some(song) = song {
-                if db::songs::update_song_tags(&conn, id, song).map_err(|e| e.to_string())? > 0 {
+        let mut conn = db.0.lock().map_err(|e| e.to_string())?;
+        control.check()?;
+        let tx = conn.transaction().map_err(|err| err.to_string())?;
+        for (id, modified, song) in &results {
+            control.check()?;
+            if let Some(song) = song.as_ref().filter(|song| song.duration > 0.0 || song.sample_rate.is_some()) {
+                if db::songs::update_song_tags(&tx, id, song, *modified).map_err(|e| e.to_string())? > 0 {
                     updated += 1;
                 }
             }
         }
+        control.commit(tx).map_err(|err| err.to_string())?;
     }
     if updated > 0 {
         let _ = app.emit("library-updated", ());
@@ -488,8 +508,8 @@ pub async fn webdav_scan_dir_to_db(
             .map_err(|e| e.to_string())?
     };
     let existing_modified: std::collections::HashMap<String, i64> = existing_metadata
-        .iter()
-        .filter_map(|(id, meta)| meta.file_modified.map(|m| (id.clone(), m)))
+        .values()
+        .filter_map(db::songs::StreamSongMeta::known_remote_revision)
         .collect();
 
     let cache_arc = cover_cache.0.lock().map_err(|e| e.to_string())?.clone_arc();
@@ -524,7 +544,7 @@ pub async fn webdav_scan_dir_to_db(
             let id = format!("{}-{}", server_id, s.id);
             let existing = existing_metadata.get(&id);
             let use_existing = existing
-                .map(|meta| s.file_modified.is_some() && meta.file_modified == s.file_modified)
+                .map(|meta| s.duration <= 0.0 && s.file_modified.is_some() && meta.file_modified == s.file_modified)
                 .unwrap_or(false);
             let (title, artist, album, duration) = if use_existing {
                 let meta = existing.expect("checked above");
@@ -763,7 +783,9 @@ pub async fn test_subsonic_connection(config: StreamServerConfig) -> Result<Conn
 /// 从 Subsonic 服务器获取所有歌曲
 #[tauri::command]
 pub async fn fetch_subsonic_songs(config: StreamServerConfig) -> Result<Vec<ScannedSong>, String> {
-    subsonic::fetch_all_songs(&config).await
+    let control = ScanControl::default();
+    tauri::async_runtime::spawn_blocking(move || pollster::block_on(subsonic::fetch_all_songs(&config, &control)))
+        .await.map_err(|err| err.to_string())?
 }
 
 /// 获取 Subsonic 歌曲流 URL

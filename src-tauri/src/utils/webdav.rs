@@ -377,6 +377,7 @@ pub fn fetch_all_songs(
     progress: Option<ProgressSender<(usize, usize)>>,
     read_tags: bool,
     checkpoint: Option<&crate::source::scan::checkpoint::ScanCheckpoint>,
+    control: &crate::source::scan::control::ScanControl,
 ) -> Result<Vec<ScannedSong>, String> {
     let client = build_blocking_client_for(&clean_base_url(config))?;
     let headers = build_auth_headers(config);
@@ -394,6 +395,7 @@ pub fn fetch_all_songs(
         progress,
         read_tags,
         checkpoint,
+        control,
     )
 }
 
@@ -418,6 +420,7 @@ pub fn scan_dir(
         progress,
         false,
         None,
+        &Default::default(),
     )
 }
 
@@ -432,6 +435,7 @@ fn scan_from(
     progress: Option<ProgressSender<(usize, usize)>>,
     read_tags: bool,
     mut checkpoint: Option<&crate::source::scan::checkpoint::ScanCheckpoint>,
+    control: &crate::source::scan::control::ScanControl,
 ) -> Result<Vec<ScannedSong>, String> {
     let mut queue = VecDeque::new();
     let mut audio_urls: Vec<(String, Option<i64>)> = Vec::new();
@@ -462,6 +466,13 @@ fn scan_from(
     }
 
     while let Some(dir) = queue.pop_front() {
+        if let Err(err) = control.check() {
+            queue.push_front(dir);
+            if let Some(cp) = checkpoint {
+                cp.save_queue(&queue);
+            }
+            return Err(err);
+        }
         let entries = match list_dir(client, headers, &dir) {
             Ok(list) => list,
             Err(e) => {
@@ -513,6 +524,7 @@ fn scan_from(
     if let Some(cp) = &checkpoint {
         cp.save_queue(&queue);
     }
+    control.check()?;
 
     // 快速模式：仅文件名入库，不下载任何音频数据（慢网速下秒级完成）
     if !read_tags {
@@ -536,6 +548,7 @@ fn scan_from(
         audio_urls
             .par_iter()
             .map(|(url, modified)| {
+                control.check()?;
                 let song = read_remote_song(client, headers, config, url, *modified, cover_cache, existing_modified);
                 if let Some(tx) = &progress {
                     let n = done.fetch_add(1, Ordering::Relaxed) + 1;
@@ -543,10 +556,10 @@ fn scan_from(
                         let _ = tx.send((n, total));
                     }
                 }
-                song
+                Ok(song)
             })
-            .collect()
-    });
+            .collect::<Result<_, String>>()
+    })?;
 
     songs.sort_by(|a, b| a.file_path.cmp(&b.file_path));
     Ok(songs)
@@ -729,10 +742,10 @@ fn read_remote_song(
     use std::io::Read;
 
     let tmp_dir = std::env::temp_dir();
-    let tmp_path = tmp_dir.join(format!("bayin-probe-{:x}.bin", hash_url(url)));
+    let tmp_path = tmp_dir.join(format!("bayin-probe-{:032x}.bin", rand::random::<u128>()));
     let mut tmp_file = match std::fs::File::create(&tmp_path) {
         Ok(f) => f,
-        Err(_) => return fallback_song(url),
+        Err(_) => return fallback_song_with_modified(url, modified),
     };
 
     let resp = match client
@@ -742,7 +755,11 @@ fn read_remote_song(
         .send()
     {
         Ok(r) => r,
-        Err(_) => return fallback_song(url),
+        Err(_) => {
+            drop(tmp_file);
+            let _ = std::fs::remove_file(&tmp_path);
+            return fallback_song_with_modified(url, modified);
+        }
     };
     let status = resp.status().as_u16();
 
@@ -783,7 +800,7 @@ pub(crate) fn parse_probe_bytes(
     if bytes.is_empty() {
         return fallback_song_with_modified(id, modified);
     }
-    let tmp_path = std::env::temp_dir().join(format!("bayin-probe-{:x}.bin", hash_url(id)));
+    let tmp_path = std::env::temp_dir().join(format!("bayin-probe-{:032x}.bin", rand::random::<u128>()));
     if std::fs::write(&tmp_path, bytes).is_err() {
         return fallback_song_with_modified(id, modified);
     }
@@ -799,13 +816,22 @@ pub(crate) fn parse_probe_file(
     modified: Option<i64>,
     cover_cache: Option<&CoverCache>,
 ) -> ScannedSong {
-    let fallback = fallback_song(url);
+    let fallback = fallback_song_with_modified(url, modified);
 
-    let tagged_file = match Probe::open(path) {
-        Ok(p) => match p.read() {
-            Ok(f) => f,
+    let probe = match Probe::open(path) {
+        Ok(probe) => probe,
+        Err(_) => return fallback,
+    };
+    let probe = if probe.file_type().is_none() {
+        match probe.guess_file_type() {
+            Ok(probe) => probe,
             Err(_) => return fallback,
-        },
+        }
+    } else {
+        probe
+    };
+    let tagged_file = match probe.read() {
+        Ok(tagged_file) => tagged_file,
         Err(_) => return fallback,
     };
 
@@ -829,11 +855,7 @@ pub(crate) fn parse_probe_file(
         .unwrap_or_else(|| "Unknown Album".to_string());
 
     let properties = tagged_file.properties();
-    let ext = path
-        .extension()
-        .and_then(|e| e.to_str())
-        .unwrap_or("")
-        .to_lowercase();
+    let ext = fallback.format.unwrap_or_default();
     let is_sq = matches!(ext.as_str(), "flac" | "wav" | "ape" | "wv" | "aiff" | "alac");
     let is_hr = properties.sample_rate().map(|r| r > 44100).unwrap_or(false)
         || properties.bit_depth().map(|d| d > 16).unwrap_or(false);
@@ -880,15 +902,11 @@ fn fallback_title(url: &str) -> String {
     percent_decode(name)
 }
 
-fn fallback_song(url: &str) -> ScannedSong {
-    fallback_song_with_modified(url, None)
-}
-
 /// 文件名级兜底歌曲（增量同步跳过探测时使用），保留远程修改时间
 pub(crate) fn fallback_song_with_modified(url: &str, modified: Option<i64>) -> ScannedSong {
-    let ext = url
-        .rsplit('.')
-        .next()
+    let ext = url.split('?').next().unwrap_or(url)
+        .rsplit(['/', '\\']).next().unwrap_or_default()
+        .rsplit_once('.').map(|(_, ext)| ext)
         .unwrap_or("")
         .to_lowercase();
     ScannedSong {

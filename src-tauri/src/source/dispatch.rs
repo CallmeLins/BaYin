@@ -44,10 +44,12 @@ pub fn fetch_songs(
     progress: Option<super::ScanProgress>,
     read_tags: bool,
     checkpoint: Option<std::sync::Arc<super::scan::checkpoint::ScanCheckpoint>>,
+    control: &super::scan::control::ScanControl,
 ) -> Result<Vec<ScannedSong>, String> {
+    control.check()?;
     let reg = registry();
     let conn = reg.resolve(config)?;
-    conn.fetch_all_songs(config, cover_cache, existing_modified, progress, read_tags, checkpoint)
+    conn.fetch_all_songs(config, cover_cache, existing_modified, progress, read_tags, checkpoint, control)
 }
 
 /// 生成流 URL。

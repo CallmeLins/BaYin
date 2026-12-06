@@ -319,12 +319,14 @@ fn walk_audio(
     ftp: &mut FtpStream,
     dir: &str,
     max_entries: usize,
+    control: &crate::source::scan::control::ScanControl,
 ) -> Result<Vec<(String, Option<u64>, Option<i64>)>, String> {
     let mut out = Vec::new();
     let mut stack = vec![normalize_rel(dir)];
     let mut visited = 0usize;
 
     while let Some(current) = stack.pop() {
+        control.check()?;
         let entries = list_entries(ftp, &current)?;
         for e in entries {
             visited += 1;
@@ -351,12 +353,25 @@ pub fn scan_dir(
     progress: Option<crate::source::ScanProgress>,
     read_tags: bool,
 ) -> Result<Vec<ScannedSong>, String> {
+    scan_dir_controlled(config, cover_cache, existing_modified, dir_url, progress, read_tags, &Default::default())
+}
+
+fn scan_dir_controlled(
+    config: &StreamServerConfig,
+    cover_cache: Option<&CoverCache>,
+    existing_modified: Option<&HashMap<String, i64>>,
+    dir_url: &str,
+    progress: Option<crate::source::ScanProgress>,
+    read_tags: bool,
+    control: &crate::source::scan::control::ScanControl,
+) -> Result<Vec<ScannedSong>, String> {
     let mut ftp = connect(config)?;
-    let files = walk_audio(&mut ftp, dir_url, 100_000)?;
+    let files = walk_audio(&mut ftp, dir_url, 100_000, control)?;
     let total = files.len();
     let mut out = Vec::with_capacity(total);
 
     for (idx, (rel, size, modified)) in files.into_iter().enumerate() {
+        control.check()?;
         let unchanged = match (existing_modified, modified) {
             (Some(map), Some(m)) => map.get(&rel).map(|old| *old == m).unwrap_or(false),
             _ => false,
@@ -394,8 +409,9 @@ pub fn fetch_all_songs(
     existing_modified: Option<&HashMap<String, i64>>,
     progress: Option<crate::source::ScanProgress>,
     read_tags: bool,
+    control: &crate::source::scan::control::ScanControl,
 ) -> Result<Vec<ScannedSong>, String> {
-    scan_dir(config, cover_cache, existing_modified, "", progress, read_tags)
+    scan_dir_controlled(config, cover_cache, existing_modified, "", progress, read_tags, control)
 }
 
 // ==================== 读取 ====================

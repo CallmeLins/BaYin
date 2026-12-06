@@ -411,21 +411,24 @@ pub fn apply_local_scan(
     remove_ids: &[String],
     batch_size: usize,
     mut on_saved: impl FnMut(usize),
+    control: &crate::source::scan::control::ScanControl,
 ) -> Result<usize> {
     let tx = conn.transaction()?;
     let mut removed = 0;
     {
         let mut delete = tx.prepare("DELETE FROM songs WHERE source_type = 'local' AND id = ?1")?;
         for id in remove_ids {
+            control.check_db()?;
             removed += delete.execute([id])?;
         }
     }
     let mut saved = 0;
     for chunk in songs.chunks(batch_size.max(1)) {
+        control.check_db()?;
         saved += upsert_songs(&tx, chunk, "local", None)?;
         on_saved(saved);
     }
-    tx.commit()?;
+    control.commit(tx)?;
     Ok(removed)
 }
 
@@ -434,12 +437,14 @@ pub fn sync_stream_songs(
     conn: &mut Connection,
     server_id: &str,
     songs: &[SongInput],
+    control: &crate::source::scan::control::ScanControl,
 ) -> Result<usize> {
     let tx = conn.transaction()?;
     tx.execute("CREATE TEMP TABLE scanned_stream_ids (id TEXT PRIMARY KEY)", [])?;
     {
         let mut insert = tx.prepare("INSERT OR IGNORE INTO scanned_stream_ids (id) VALUES (?1)")?;
         for song in songs {
+            control.check_db()?;
             insert.execute([&song.id])?;
         }
     }
@@ -448,9 +453,12 @@ pub fn sync_stream_songs(
          AND NOT EXISTS (SELECT 1 FROM scanned_stream_ids WHERE scanned_stream_ids.id = songs.id)",
         [server_id],
     )?;
-    upsert_songs(&tx, songs, "stream", Some(server_id))?;
+    for chunk in songs.chunks(500) {
+        control.check_db()?;
+        upsert_songs(&tx, chunk, "stream", Some(server_id))?;
+    }
     tx.execute("DROP TABLE scanned_stream_ids", [])?;
-    tx.commit()?;
+    control.commit(tx)?;
     Ok(removed)
 }
 
@@ -476,20 +484,30 @@ fn upsert_songs(
               album = excluded.album,
               duration = excluded.duration,
               file_path = excluded.file_path,
-              file_size = excluded.file_size,
-              is_hr = excluded.is_hr,
-              is_sq = excluded.is_sq,
+              file_size = CASE WHEN excluded.source_type = 'stream' AND excluded.file_modified = songs.file_modified
+                               THEN COALESCE(NULLIF(excluded.file_size, 0), songs.file_size) ELSE excluded.file_size END,
+              is_hr = CASE WHEN excluded.source_type = 'stream' AND excluded.file_modified = songs.file_modified
+                           THEN COALESCE(excluded.is_hr, songs.is_hr) ELSE excluded.is_hr END,
+              is_sq = CASE WHEN excluded.source_type = 'stream' AND excluded.file_modified = songs.file_modified
+                           THEN COALESCE(excluded.is_sq, songs.is_sq) ELSE excluded.is_sq END,
               cover_hash = excluded.cover_hash,
               source_type = excluded.source_type,
               server_id = excluded.server_id,
               server_song_id = excluded.server_song_id,
               stream_info = excluded.stream_info,
               file_modified = excluded.file_modified,
-              format = excluded.format,
-              bit_depth = excluded.bit_depth,
-              sample_rate = excluded.sample_rate,
-              bitrate = excluded.bitrate,
-              channels = excluded.channels,
+              format = CASE WHEN excluded.source_type = 'stream' AND excluded.file_modified = songs.file_modified
+                                 AND excluded.sample_rate IS NULL AND excluded.channels IS NULL
+                                 AND excluded.bitrate IS NULL AND excluded.bit_depth IS NULL
+                            THEN COALESCE(songs.format, excluded.format) ELSE excluded.format END,
+              bit_depth = CASE WHEN excluded.source_type = 'stream' AND excluded.file_modified = songs.file_modified
+                               THEN COALESCE(excluded.bit_depth, songs.bit_depth) ELSE excluded.bit_depth END,
+              sample_rate = CASE WHEN excluded.source_type = 'stream' AND excluded.file_modified = songs.file_modified
+                                 THEN COALESCE(excluded.sample_rate, songs.sample_rate) ELSE excluded.sample_rate END,
+              bitrate = CASE WHEN excluded.source_type = 'stream' AND excluded.file_modified = songs.file_modified
+                             THEN COALESCE(excluded.bitrate, songs.bitrate) ELSE excluded.bitrate END,
+              channels = CASE WHEN excluded.source_type = 'stream' AND excluded.file_modified = songs.file_modified
+                              THEN COALESCE(excluded.channels, songs.channels) ELSE excluded.channels END,
               updated_at = excluded.updated_at"
             // 注意：lyrics 不在 DO UPDATE 列表里，重新扫描时保留已缓存的歌词
     )?;
@@ -605,36 +623,45 @@ pub fn update_song_duration_by_server(
     )
 }
 
-/// 查询需要补全标签的流媒体歌曲（duration = 0），返回 (库内 id, server_song_id)
+/// 查询时长或音质信息缺失的流媒体歌曲及其扫描版本。
 pub fn get_stream_songs_needing_tags(
     conn: &Connection,
     server_id: &str,
-) -> Result<Vec<(String, String)>> {
+) -> Result<Vec<(String, String, Option<i64>)>> {
     let mut stmt = conn.prepare(
-        "SELECT id, server_song_id FROM songs
-         WHERE server_id = ?1 AND duration <= 0 AND server_song_id IS NOT NULL",
+        "SELECT id, server_song_id, file_modified FROM songs
+         WHERE server_id = ?1 AND server_song_id IS NOT NULL
+           AND (duration <= 0 OR (sample_rate IS NULL AND channels IS NULL AND bitrate IS NULL AND bit_depth IS NULL))",
     )?;
     let rows = stmt.query_map(params![server_id], |row| {
-        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        Ok((row.get(0)?, row.get(1)?, row.get(2)?))
     })?;
     rows.collect::<Result<Vec<_>>>()
 }
 
-/// 用探测结果更新歌曲标签（仅当库内时长仍为 0，避免覆盖已补全的数据）
+/// 仅为探测时的曲目版本补全缺失元数据。
 pub fn update_song_tags(
     conn: &Connection,
     id: &str,
     song: &crate::models::ScannedSong,
+    expected_modified: Option<i64>,
 ) -> Result<usize> {
     conn.execute(
         "UPDATE songs SET
-            title = ?2, artist = ?3, album = ?4, duration = ?5,
+            title = CASE WHEN duration <= 0 THEN ?2 ELSE title END,
+            artist = CASE WHEN duration <= 0 THEN ?3 ELSE artist END,
+            album = CASE WHEN duration <= 0 THEN ?4 ELSE album END,
+            duration = CASE WHEN duration <= 0 THEN ?5 ELSE duration END,
             format = COALESCE(?6, format), bit_depth = COALESCE(?7, bit_depth),
             sample_rate = COALESCE(?8, sample_rate), bitrate = COALESCE(?9, bitrate),
             channels = COALESCE(?10, channels),
             cover_hash = COALESCE(?11, cover_hash),
+            file_size = COALESCE(NULLIF(?12, 0), file_size),
+            is_hr = COALESCE(?13, is_hr),
+            is_sq = COALESCE(?14, is_sq),
             updated_at = strftime('%s','now')
-         WHERE id = ?1 AND duration <= 0",
+         WHERE id = ?1 AND file_modified IS ?15
+           AND (duration <= 0 OR (sample_rate IS NULL AND channels IS NULL AND bitrate IS NULL AND bit_depth IS NULL))",
         params![
             id,
             song.title,
@@ -647,6 +674,10 @@ pub fn update_song_tags(
             song.bitrate.map(|b| b as i64),
             song.channels.map(|c| c as i64),
             song.cover_hash,
+            song.file_size as i64,
+            song.is_hr,
+            song.is_sq,
+            expected_modified,
         ],
     )
 }
@@ -782,6 +813,16 @@ pub struct StreamSongMeta {
     pub album: String,
     pub duration: f64,
     pub file_modified: Option<i64>,
+    pub server_song_id: Option<String>,
+}
+
+impl StreamSongMeta {
+    pub fn known_remote_revision(&self) -> Option<(String, i64)> {
+        if self.duration <= 0.0 {
+            return None;
+        }
+        Some((self.server_song_id.clone()?, self.file_modified?))
+    }
 }
 
 /// Load existing stream song metadata by song id (used to skip unchanged files).
@@ -794,7 +835,7 @@ pub fn get_stream_metadata_by_source(
 
     if let Some(sid) = server_id {
         let mut stmt = conn.prepare(
-            "SELECT id, title, artist, album, duration, file_modified FROM songs
+            "SELECT id, title, artist, album, duration, file_modified, server_song_id FROM songs
              WHERE source_type = ?1 AND server_id = ?2",
         )?;
         let rows = stmt.query_map(params![source_type, sid], |row| {
@@ -806,6 +847,7 @@ pub fn get_stream_metadata_by_source(
                     album: row.get(3)?,
                     duration: row.get(4)?,
                     file_modified: row.get(5)?,
+                    server_song_id: row.get(6)?,
                 },
             ))
         })?;
@@ -969,11 +1011,12 @@ mod tests {
         ).unwrap();
 
         let remove_ids = ["remove".to_string()];
-        assert!(apply_local_scan(&mut conn, &[song("keep", "new"), song("bad", "bad")], &remove_ids, 1, |_| {}).is_err());
+        let control = Default::default();
+        assert!(apply_local_scan(&mut conn, &[song("keep", "new"), song("bad", "bad")], &remove_ids, 1, |_| {}, &control).is_err());
         assert_eq!(get_song_count(&conn).unwrap(), 2);
         assert_eq!(get_liked_songs(&conn, 10).unwrap()[0].title, "old");
 
-        assert_eq!(apply_local_scan(&mut conn, &[song("keep", "new")], &remove_ids, 0, |_| {}).unwrap(), 1);
+        assert_eq!(apply_local_scan(&mut conn, &[song("keep", "new")], &remove_ids, 0, |_| {}, &control).unwrap(), 1);
         assert_eq!(get_liked_songs(&conn, 10).unwrap()[0].title, "new");
     }
 
@@ -981,27 +1024,83 @@ mod tests {
     fn complete_sync_is_atomic_and_preserves_user_state() {
         let mut conn = Connection::open_in_memory().unwrap();
         crate::db::init_db(&conn).unwrap();
-        sync_stream_songs(&mut conn, "server", &[song("keep", "old"), song("gone", "gone")]).unwrap();
-        sync_stream_songs(&mut conn, "other", &[song("other-song", "other")]).unwrap();
+        let control = Default::default();
+        sync_stream_songs(&mut conn, "server", &[song("keep", "old"), song("gone", "gone")], &control).unwrap();
+        sync_stream_songs(&mut conn, "other", &[song("other-song", "other")], &control).unwrap();
         set_song_liked(&conn, "keep", true).unwrap();
         record_play(&conn, "keep").unwrap();
         conn.execute_batch(
             "CREATE TRIGGER reject_track BEFORE INSERT ON songs WHEN NEW.id = 'bad'
              BEGIN SELECT RAISE(ABORT, 'test write failure'); END;"
         ).unwrap();
-        assert!(sync_stream_songs(&mut conn, "server", &[song("keep", "new"), song("bad", "bad")]).is_err());
+        assert!(sync_stream_songs(&mut conn, "server", &[song("keep", "new"), song("bad", "bad")], &control).is_err());
         let songs = get_stream_metadata_by_source(&conn, "stream", Some("server")).unwrap();
         assert_eq!(songs["keep"].title, "old");
         assert!(songs.contains_key("gone"));
 
         let mut updated = song("keep", "new");
         updated.created_at = Some(200);
-        assert_eq!(sync_stream_songs(&mut conn, "server", &[updated]).unwrap(), 1);
+        assert_eq!(sync_stream_songs(&mut conn, "server", &[updated], &control).unwrap(), 1);
         let favorites = get_liked_songs(&conn, 10).unwrap();
         assert_eq!(favorites[0].title, "new");
         assert_eq!(favorites[0].play_count, 1);
         assert_eq!(favorites[0].created_at, 100);
-        assert_eq!(sync_stream_songs(&mut conn, "server", &[]).unwrap(), 1);
+        assert_eq!(sync_stream_songs(&mut conn, "server", &[], &control).unwrap(), 1);
         assert_eq!(get_song_count(&conn).unwrap(), 1);
+    }
+
+    #[test]
+    fn cancelled_scan_rolls_back_pending_changes() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        crate::db::init_db(&conn).unwrap();
+        save_songs(&mut conn, &[song("local", "old"), song("remove", "old")], "local", None).unwrap();
+        let control = crate::source::scan::control::ScanControl::default();
+        let result = apply_local_scan(&mut conn, &[song("local", "new")], &["remove".into()], 1, |_| control.cancel(), &control);
+        assert!(result.is_err());
+        assert_eq!(get_song_count(&conn).unwrap(), 2);
+        assert!(get_all_songs(&conn).unwrap().iter().all(|song| song.title == "old"));
+
+        sync_stream_songs(&mut conn, "server", &[song("remote", "remote")], &Default::default()).unwrap();
+        set_song_liked(&conn, "remote", true).unwrap();
+        assert!(sync_stream_songs(&mut conn, "server", &[], &control).is_err());
+        assert_eq!(get_liked_songs(&conn, 10).unwrap()[0].id, "remote");
+    }
+
+    #[test]
+    fn quick_rescan_keeps_audio_properties_only_for_the_same_revision() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        crate::db::init_db(&conn).unwrap();
+        let control = Default::default();
+        let mut detailed = song("server-track", "Tagged title");
+        detailed.file_modified = Some(10);
+        detailed.server_song_id = Some("track".into());
+        detailed.file_size = 1000;
+        detailed.is_hr = Some(true);
+        detailed.is_sq = Some(true);
+        detailed.format = Some("flac".into());
+        detailed.bit_depth = Some(24);
+        detailed.sample_rate = Some(96000);
+        detailed.bitrate = Some(2000);
+        detailed.channels = Some(2);
+        sync_stream_songs(&mut conn, "server", &[detailed], &control).unwrap();
+        let mut quick = song("server-track", "Filename");
+        quick.file_modified = Some(10);
+        quick.server_song_id = Some("track".into());
+        quick.format = Some("bin".into());
+        sync_stream_songs(&mut conn, "server", &[quick.clone()], &control).unwrap();
+        let stored = get_all_songs(&conn).unwrap().pop().unwrap();
+        assert_eq!(stored.file_size, 1000);
+        assert_eq!((stored.is_hr, stored.is_sq), (Some(true), Some(true)));
+        assert_eq!(stored.format.as_deref(), Some("flac"));
+        assert_eq!((stored.bit_depth, stored.sample_rate, stored.bitrate, stored.channels), (Some(24), Some(96000), Some(2000), Some(2)));
+        let metadata = get_stream_metadata_by_source(&conn, "stream", Some("server")).unwrap();
+        assert_eq!(metadata["server-track"].known_remote_revision(), Some(("track".into(), 10)));
+
+        quick.file_modified = Some(11);
+        quick.duration = 0.0;
+        sync_stream_songs(&mut conn, "server", &[quick], &control).unwrap();
+        let stored = get_all_songs(&conn).unwrap().pop().unwrap();
+        assert_eq!((stored.file_size, stored.is_hr, stored.sample_rate), (0, None, None));
+        assert_eq!(get_stream_songs_needing_tags(&conn, "server").unwrap(), vec![("server-track".into(), "track".into(), Some(11))]);
     }
 }
