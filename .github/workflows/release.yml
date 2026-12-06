@@ -76,6 +76,9 @@ jobs:
         with:
           workspaces: ./src-tauri -> target
 
+      - name: Regenerate Tauri edge-to-edge permissions
+        run: cargo clean --locked --manifest-path src-tauri/Cargo.toml -p tauri-plugin-edge-to-edge
+
       - name: Install Frontend Dependencies
         run: npm ci
         working-directory: ./src-ui
@@ -191,6 +194,9 @@ jobs:
         uses: swatinem/rust-cache@v2
         with:
           workspaces: ./src-tauri -> target
+
+      - name: Regenerate Tauri edge-to-edge permissions
+        run: cargo clean --locked --manifest-path src-tauri/Cargo.toml -p tauri-plugin-edge-to-edge
 
       - name: Install Frontend Dependencies
         run: npm ci
