@@ -16,7 +16,6 @@ pub mod desktop {
     use crate::commands::CoverCacheState;
     use crate::db::{self, DbState, SongInput};
     use crate::utils::audio;
-    use crate::utils::cover::extract_and_cache_cover;
 
     /// Shared state for the file watcher
     pub struct WatcherState {
@@ -193,6 +192,15 @@ pub mod desktop {
         let db_state: tauri::State<'_, DbState> = app_handle.state();
         let cover_cache_state: tauri::State<'_, CoverCacheState> = app_handle.state();
 
+        let min_duration = match db_state.0.lock() {
+            Ok(conn) => match db::servers::get_scan_config(&conn) {
+                Ok(Some(config)) if config.skip_short => config.min_duration,
+                Ok(_) => 0.0,
+                Err(_) => return,
+            },
+            Err(_) => return,
+        };
+
         // Get cover cache for processing
         let cover_cache = match cover_cache_state.0.lock() {
             Ok(c) => c.clone_arc(),
@@ -219,10 +227,12 @@ pub mod desktop {
             let song_inputs: Vec<SongInput> = to_scan
                 .iter()
                 .filter_map(|path| {
-                    audio::read_metadata_with_mtime(path).ok().map(|song| {
-                        // Extract and cache cover
-                        let cover_hash = extract_and_cache_cover(path, &cover_cache).ok().flatten();
-                        SongInput {
+                    let (song, cover_hash) = audio::read_metadata_with_cover(path, &cover_cache, min_duration).ok()?;
+                    if song.duration < min_duration {
+                        to_delete.push(song.file_path);
+                        return None;
+                    }
+                    Some(SongInput {
                             id: song.id,
                             title: song.title,
                             artist: song.artist,
@@ -243,7 +253,6 @@ pub mod desktop {
                             channels: song.channels,
                             lyrics: None,
                             created_at: None,
-                        }
                     })
                 })
                 .collect();

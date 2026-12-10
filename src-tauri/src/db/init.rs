@@ -4,7 +4,7 @@ use rusqlite::{params, Connection, Result};
 use serde_json::json;
 use std::path::Path;
 
-const CURRENT_SCHEMA_VERSION: i32 = 14;
+const CURRENT_SCHEMA_VERSION: i32 = 15;
 
 /// Initialize the database with tables and indexes
 pub fn init_db(conn: &Connection) -> Result<()> {
@@ -75,6 +75,19 @@ fn run_migrations(conn: &Connection, from_version: i32) -> Result<()> {
     }
     if from_version < 14 {
         migrate_v14(conn)?;
+    }
+    if from_version < 15 {
+        conn.execute_batch(
+            "BEGIN;
+             CREATE TABLE IF NOT EXISTS daily_mix_snapshots (
+                 day INTEGER NOT NULL,
+                 song_limit INTEGER NOT NULL,
+                 song_ids TEXT NOT NULL,
+                 PRIMARY KEY (day, song_limit)
+             );
+             INSERT INTO schema_version (version) VALUES (15);
+             COMMIT;",
+        )?;
     }
 
     Ok(())
@@ -587,7 +600,7 @@ mod tests {
     fn legacy_db() -> Connection {
         let conn = Connection::open_in_memory().unwrap();
         init_db(&conn).unwrap();
-        conn.execute("DELETE FROM schema_version WHERE version = 14", [])
+        conn.execute("DELETE FROM schema_version WHERE version > 13", [])
             .unwrap();
 
         for (id, server_type) in [

@@ -3,7 +3,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread;
 use symphonia::core::io::MediaSource;
 use log::error;
-use crate::source::cache::StreamRevision;
+use crate::source::cache::{queue_range_write, range_write_generation, StreamRevision, RANGE_WRITE_BATCH};
 
 const PRE_BUFFER: usize = 128 * 1024; // 128 KB pre-buffer before playback starts
 const READ_CHUNK: usize = 64 * 1024; // 64 KB per network read
@@ -296,19 +296,27 @@ impl HttpStreamSource {
         cache_key: Option<(String, String)>,
         start_offset: u64,
     ) -> thread::JoinHandle<()> {
-        let cache_identity = cache_key.zip(response_revision(&resp));
+        let cache_identity = cache_key.zip(response_revision(&resp)).map(Arc::new);
+        let cache_sink = cache_identity.zip(range_write_generation());
         thread::Builder::new()
             .name("http-stream-dl".into())
             .spawn(move || {
                 let mut tmp = vec![0u8; READ_CHUNK];
                 // 当前下载写入的绝对偏移（写透持久缓存用）。
                 let mut abs_offset = start_offset;
+                let mut batch = Vec::new();
+                let mut batch_start = start_offset;
+                let flush_batch = |batch: &mut Vec<u8>, offset| {
+                    if let Some((identity, generation)) = &cache_sink {
+                        queue_range_write(identity.clone(), *generation, offset, std::mem::take(batch));
+                    }
+                };
                 loop {
                     // Check abort
                     {
                         let buf = safe_lock(&shared.0, "shared_buffer");
                         if buf.abort {
-                            return;
+                            break;
                         }
                     }
 
@@ -317,7 +325,7 @@ impl HttpStreamSource {
                             let mut buf = safe_lock(&shared.0, "shared_buffer");
                             buf.done = true;
                             shared.1.notify_all();
-                            return;
+                            break;
                         }
                         Ok(n) => {
                             // Write to cache file first (outside mutex for perf)
@@ -327,25 +335,13 @@ impl HttpStreamSource {
                                     buf.error = Some(format!("Cache write error: {}", e));
                                     buf.done = true;
                                     shared.1.notify_all();
-                                    return;
+                                    break;
                                 }
                             }
 
-                            // 写透到进程级 Range 稀疏缓存（A5，尽力而为、失败静默）。
-                            if let Some(((ref sid, ref uid), ref revision)) = cache_identity {
-                                crate::source::cache::range_cache_write(
-                                    sid,
-                                    uid,
-                                    abs_offset,
-                                    &tmp[..n],
-                                    revision,
-                                );
-                            }
-                            abs_offset += n as u64;
-
                             let mut buf = safe_lock(&shared.0, "shared_buffer");
                             if buf.abort {
-                                return;
+                                break;
                             }
                             if buf.data_start + buf.data.len() as u64 != buf.downloaded_end {
                                 buf.data_start = buf.downloaded_end;
@@ -362,6 +358,18 @@ impl HttpStreamSource {
                             }
 
                             shared.1.notify_all();
+                            drop(buf);
+                            if cache_sink.is_some() {
+                                if batch.is_empty() {
+                                    batch_start = abs_offset;
+                                    batch.reserve(RANGE_WRITE_BATCH + READ_CHUNK);
+                                }
+                                batch.extend_from_slice(&tmp[..n]);
+                                if batch.len() >= RANGE_WRITE_BATCH {
+                                    flush_batch(&mut batch, batch_start);
+                                }
+                            }
+                            abs_offset += n as u64;
                         }
                         Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                         Err(e) => {
@@ -369,9 +377,12 @@ impl HttpStreamSource {
                             buf.error = Some(e.to_string());
                             buf.done = true;
                             shared.1.notify_all();
-                            return;
+                            break;
                         }
                     }
+                }
+                if !safe_lock(&shared.0, "shared_buffer").abort {
+                    flush_batch(&mut batch, batch_start);
                 }
             })
             .expect("Failed to spawn download thread")
@@ -516,7 +527,7 @@ impl HttpStreamSource {
         }))
     }
 
-    /// Abort current download, handle seek by either reusing cache or making a new Range request.
+    /// Buffered seeks stay in the current segment. This path opens a new segment.
     fn reopen_from(&mut self, offset: u64) -> io::Result<()> {
         let result = self.replace_download(offset);
         if let Err(err) = &result {
@@ -530,88 +541,8 @@ impl HttpStreamSource {
     }
 
     fn replace_download(&mut self, offset: u64) -> io::Result<()> {
-        let (can_use_cache, old_segment_start, old_downloaded_end, old_done, old_cache_path): (bool, u64, u64, bool, Option<String>) = {
-            let mut buf = safe_lock(&self.buf.0, "stream_buffer");
-            buf.abort = true;
-            (
-                buf.error.is_none() && buf.cache_path.is_some() && offset >= buf.segment_start && offset < buf.downloaded_end,
-                buf.segment_start,
-                buf.downloaded_end,
-                buf.done,
-                buf.cache_path.clone(),
-            )
-        };
-
-        if let Some(handle) = self._download_thread.take() {
-            let _ = handle.join();
-        }
-
-        if can_use_cache {
-            let path = old_cache_path
-                .ok_or_else(|| io::Error::new(io::ErrorKind::Other, "missing cache path"))?;
-
-            // Open cache file: one handle for reading, one for appending new data
-            let read_file = std::fs::OpenOptions::new()
-                .read(true)
-                .open(&path)
-                .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("Failed to open cache for read: {}", e)))?;
-
-            let shared = Arc::new((
-                Mutex::new(StreamBuffer {
-                    data: Vec::with_capacity(512 * 1024),
-                    data_start: offset,
-                    segment_start: old_segment_start,
-                    downloaded_end: old_downloaded_end,
-                    cache_file: Some(read_file),
-                    cache_path: None,
-                    done: old_done,
-                    error: None,
-                    abort: false,
-                }),
-                Condvar::new(),
-            ));
-
-            // Fill in-memory window from cache
-            {
-                let mut buf = safe_lock(&shared.0, "shared_buffer");
-                buf.fill_window_from_cache(offset)?;
-            }
-
-            // Resume download from where we left off (if we haven't finished)
-            let handle = if !old_done && (self.content_length == 0 || old_downloaded_end < self.content_length) {
-                let resp = self.request_range(old_downloaded_end)?;
-
-                let status = resp.status().as_u16();
-                if status != 206 || range_start(resp.headers()) != Some(old_downloaded_end) {
-                    return Err(io::Error::other("Invalid response to audio resume request"));
-                } else {
-                    let append_file = std::fs::OpenOptions::new()
-                        .write(true)
-                        .append(true)
-                        .open(&path)
-                        .map_err(|err| io::Error::other(format!("Failed to open cache for append: {err}")))?;
-                    append_file.set_len(old_downloaded_end - old_segment_start)?;
-                    Some(Self::spawn_download(
-                        shared.clone(),
-                        resp,
-                        Some(append_file),
-                        self.cache_key.clone(),
-                        old_downloaded_end,
-                    ))
-                }
-            } else {
-                safe_lock(&shared.0, "stream_buffer").done = true;
-                None
-            };
-
-            safe_lock(&self.buf.0, "stream_buffer").cache_path.take();
-            safe_lock(&shared.0, "stream_buffer").cache_path = Some(path);
-            self.buf = shared;
-            self._download_thread = handle;
-            return Ok(());
-        }
-
-        // Can't reuse cache — make fresh Range request
+        safe_lock(&self.buf.0, "stream_buffer").abort = true;
+        self._download_thread.take();
         let resp = self.request_range(offset)?;
 
         let status = resp.status().as_u16();
@@ -886,6 +817,49 @@ mod tests {
     #[test]
     fn malformed_total_is_none() {
         assert_eq!(content_range_total(&headers_with("garbage")), None);
+    }
+
+    #[test]
+    fn range_seek_does_not_wait_for_stalled_previous_body() {
+        use std::io::{BufRead, BufReader};
+        use std::time::Duration;
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/track", listener.local_addr().unwrap());
+        let (complete, seek_completed) = std::sync::mpsc::channel();
+        let start = 4 * PRE_BUFFER as u64;
+        let total = start + 4;
+        let server = thread::spawn(move || {
+            let read_request = |socket: &mut std::net::TcpStream| -> Vec<String> {
+                socket.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+                BufReader::new(socket).lines().map(Result::unwrap).take_while(|line| !line.is_empty()).collect()
+            };
+            let (mut first, _) = listener.accept().unwrap();
+            read_request(&mut first);
+            write!(first, "HTTP/1.1 200 OK\r\nContent-Length: {total}\r\nConnection: close\r\n\r\n").unwrap();
+            first.write_all(&vec![0; PRE_BUFFER]).unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let deadline = std::time::Instant::now() + Duration::from_secs(3);
+            let mut next = loop {
+                match listener.accept() {
+                    Ok((socket, _)) => break socket,
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock && std::time::Instant::now() < deadline => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(error) => panic!("Range request did not start while the first body was stalled: {error}"),
+                }
+            };
+            assert!(read_request(&mut next).iter().any(|line| line.eq_ignore_ascii_case(&format!("range: bytes={start}-"))));
+            write!(next, "HTTP/1.1 206 Partial Content\r\nContent-Length: 4\r\nContent-Range: bytes {start}-{}/{total}\r\nConnection: close\r\n\r\ntail", total - 1).unwrap();
+            seek_completed.recv_timeout(Duration::from_secs(3)).unwrap();
+        });
+        let mut source = HttpStreamSource::open(&url).unwrap();
+        assert_eq!(source.seek(SeekFrom::Start(start)).unwrap(), start);
+        let mut bytes = [0; 4];
+        source.read_exact(&mut bytes).unwrap();
+        assert_eq!(&bytes, b"tail");
+        complete.send(()).unwrap();
+        server.join().unwrap();
     }
 
     #[test]

@@ -89,9 +89,9 @@ struct TimePayload {
 }
 
 #[derive(Clone, Serialize)]
-struct FftPayload {
-    frequency: Vec<u8>,
-    waveform: Vec<u8>,
+struct FftPayload<'a> {
+    frequency: &'a [u8],
+    waveform: &'a [u8],
 }
 
 #[derive(Clone, Serialize)]
@@ -684,7 +684,6 @@ impl AudioThreadState {
         state: &Arc<Mutex<PlaybackState>>,
     ) {
         self.pause_target_secs = None;
-        self.end_pending = false;
 
         if let Some(ref mut dec) = self.decoder {
             let clamped = if self.duration_secs > 0.0 {
@@ -697,11 +696,7 @@ impl AudioThreadState {
             } else {
                 self.position_secs = clamped;
                 self.last_emitted_pos = clamped;
-                if let Some(ref out) = self.output {
-                    out.flush();
-                }
-                self.eq.reset();
-                self.pending_samples.clear();
+                self.reset_after_seek();
                 update_state(
                     state,
                     self.is_playing,
@@ -710,6 +705,20 @@ impl AudioThreadState {
                     self.volume,
                 );
             }
+        }
+    }
+
+    fn reset_after_seek(&mut self) {
+        self.end_pending = false;
+        if let Some(ref out) = self.output {
+            out.flush();
+        }
+        self.eq.reset();
+        self.fft_proc.reset();
+        self.pending_samples.clear();
+        self.resample_buffer.clear();
+        if let Some(resampler) = &mut self.resampler {
+            resampler.reset();
         }
     }
 
@@ -747,7 +756,7 @@ impl AudioThreadState {
         }
 
         let (mut fade_completed, out_channels) = match (&mut self.decoder, &mut self.output) {
-            (Some(_dec), Some(out)) => (false, out.config.channels as usize),
+            (Some(_dec), Some(out)) if !out.is_flushing() => (false, out.config.channels as usize),
             _ => return false,
         };
 
@@ -762,6 +771,20 @@ impl AudioThreadState {
         }
 
         for _ in 0..32 {
+            if !self.pending_samples.is_empty() {
+                break;
+            }
+
+            match self.process_resampler(out_channels) {
+                Ok(true) => return true,
+                Ok(false) => {},
+                Err(message) => {
+                    self.end_pending = false;
+                    self.is_playing = false;
+                    let _ = app_handle.emit("audio:error", ErrorPayload { message });
+                    return false;
+                }
+            }
             if self.end_pending || !self.pending_samples.is_empty() {
                 break;
             }
@@ -788,10 +811,8 @@ impl AudioThreadState {
                         samples = convert_channels(&samples, decoded_channels, out_channels);
                     }
 
-                    if let Some(ref mut _rs) = self.resampler {
-                        fade_completed = self
-                            .process_resampler(&samples, out_channels)
-                            || fade_completed;
+                    if self.resampler.is_some() {
+                        self.resample_buffer.extend_from_slice(&samples);
                     } else {
                         self.eq.process(&mut samples);
                         self.fft_proc.push_samples(&samples, out_channels);
@@ -838,40 +859,37 @@ impl AudioThreadState {
         false
     }
 
-    /// Process resampler pipeline for one decoded chunk.
-    fn process_resampler(&mut self, samples: &[f32], out_channels: usize) -> bool {
+    fn process_resampler(&mut self, out_channels: usize) -> Result<bool, String> {
         let rs = match &mut self.resampler {
             Some(r) => r,
-            None => return false,
+            None => return Ok(false),
         };
         let out = match &mut self.output {
             Some(o) => o,
-            None => return false,
+            None => return Ok(false),
         };
 
-        self.resample_buffer.extend_from_slice(samples);
-        let needed = rs.input_frames_needed() * out_channels;
-
-        while self.resample_buffer.len() >= needed && self.pending_samples.is_empty() {
-            let chunk: Vec<f32> = self.resample_buffer.drain(..needed).collect();
-            match rs.process(&chunk) {
-                Ok(mut resampled) => {
-                    self.eq.process(&mut resampled);
-                    self.fft_proc.push_samples(&resampled, out_channels);
-                    if apply_volume_with_fade(&mut resampled, self.volume, &mut self.fade_state) {
-                        push_or_pend(&mut out.producer, &resampled, &mut self.pending_samples);
-                        return true;
-                    }
-                    push_or_pend(&mut out.producer, &resampled, &mut self.pending_samples);
-                }
-                Err(e) => log::warn!("Resample error: {}", e),
+        let mut consumed = 0;
+        let mut fade_completed = false;
+        while self.pending_samples.is_empty() && out.producer.vacant_len() > 0 {
+            let left = self.resample_buffer.len() - consumed;
+            let needed = rs.input_samples_needed();
+            if left < needed && !(self.end_pending && (left > 0 || rs.needs_tail())) {
+                break;
             }
-            let next_needed = rs.input_frames_needed() * out_channels;
-            if self.resample_buffer.len() < next_needed {
+            let end = consumed + left.min(needed);
+            let resampled = rs.process(&self.resample_buffer[consumed..end])?;
+            consumed = end;
+            self.eq.process(resampled);
+            self.fft_proc.push_samples(resampled, out_channels);
+            fade_completed = apply_volume_with_fade(resampled, self.volume, &mut self.fade_state);
+            push_or_pend(&mut out.producer, resampled, &mut self.pending_samples);
+            if fade_completed {
                 break;
             }
         }
-        false
+        self.resample_buffer.drain(..consumed);
+        Ok(fade_completed)
     }
 
     /// Handle fade-out completion.
@@ -899,11 +917,7 @@ impl AudioThreadState {
                         } else {
                             self.position_secs = target;
                             self.last_emitted_pos = target;
-                            if let Some(ref out) = self.output {
-                                out.flush();
-                            }
-                            self.eq.reset();
-                            self.pending_samples.clear();
+                            self.reset_after_seek();
                         }
                     } else {
                         self.position_secs = target;
@@ -952,7 +966,7 @@ impl AudioThreadState {
         state: &Arc<Mutex<PlaybackState>>,
         app_handle: &AppHandle,
     ) {
-        if !self.end_pending {
+        if !self.end_pending || !self.is_playing {
             return;
         }
 
@@ -962,7 +976,8 @@ impl AudioThreadState {
             .map(|o| o.producer.occupied_len())
             .unwrap_or(0);
 
-        if !self.pending_samples.is_empty() || buffered != 0 {
+        if !self.pending_samples.is_empty() || buffered != 0 || !self.resample_buffer.is_empty()
+            || self.resampler.as_ref().is_some_and(AudioResampler::needs_tail) {
             return;
         }
 
@@ -1082,7 +1097,7 @@ impl AudioThreadState {
             return;
         }
 
-        let (frequency, waveform) = self.fft_proc.compute();
+        let Some((frequency, waveform)) = self.fft_proc.compute() else { return; };
         let _ = app_handle.emit("audio:fft", FftPayload { frequency, waveform });
         self.last_fft_emit = Instant::now();
     }

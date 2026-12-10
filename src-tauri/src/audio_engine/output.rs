@@ -96,7 +96,11 @@ impl AudioOutput {
 
     /// Signal the output callback to discard all buffered audio.
     pub fn flush(&self) {
-        self.flushing.store(true, Ordering::Relaxed);
+        self.flushing.store(true, Ordering::Release);
+    }
+
+    pub fn is_flushing(&self) -> bool {
+        self.flushing.load(Ordering::Acquire)
     }
 
     pub fn has_stream_error(&self) -> bool {
@@ -118,9 +122,9 @@ fn build_output_stream(
             config,
             move |data: &mut [f32], _: &cpal::OutputCallbackInfo| {
                 // On flush: drain all buffered data and output silence
-                if flushing.load(Ordering::Relaxed) {
+                if flushing.load(Ordering::Acquire) {
                     while consumer.pop_slice(&mut flush_buf) > 0 {}
-                    flushing.store(false, Ordering::Relaxed);
+                    flushing.store(false, Ordering::Release);
                     data.fill(0.0);
                     return;
                 }

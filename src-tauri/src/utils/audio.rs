@@ -480,7 +480,11 @@ pub fn read_metadata(path: &Path) -> Result<ScannedSong, String> {
 }
 
 /// Read audio file metadata with modification time (for incremental scanning)
-pub fn read_metadata_with_mtime(path: &Path) -> Result<ScannedSongWithMtime, String> {
+pub fn read_metadata_with_cover(
+    path: &Path,
+    cache: &crate::utils::cover::CoverCache,
+    min_duration: f64,
+) -> Result<(ScannedSongWithMtime, Option<String>), String> {
     let file_path_str = path.to_string_lossy().to_string();
 
     // Get file metadata
@@ -543,7 +547,14 @@ pub fn read_metadata_with_mtime(path: &Path) -> Result<ScannedSongWithMtime, Str
     // Use file path hash as unique ID
     let id = format!("{:x}", md5::compute(&file_path_str));
 
-    Ok(ScannedSongWithMtime {
+    let cover_hash = if duration >= min_duration {
+        tag.and_then(|tag| tag.pictures().first()).and_then(|picture| {
+            cache.save_cover(picture.data(), picture.mime_type().map(|mime| mime.as_str())).ok()
+        })
+    } else {
+        None
+    };
+    Ok((ScannedSongWithMtime {
         id,
         title,
         artist,
@@ -563,5 +574,5 @@ pub fn read_metadata_with_mtime(path: &Path) -> Result<ScannedSongWithMtime, Str
         bitrate,
         channels,
         file_modified,
-    })
+    }, cover_hash))
 }

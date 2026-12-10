@@ -247,31 +247,3 @@ fn save_as_jpeg(img: &DynamicImage, path: &Path, quality: u8) -> Result<(), Stri
 
     fs::write(path, buffer.into_inner()).map_err(|e| format!("Failed to write file: {}", e))
 }
-
-/// Extract cover from audio file and cache it
-pub fn extract_and_cache_cover(
-    audio_path: &Path,
-    cache: &CoverCache,
-) -> Result<Option<String>, String> {
-    use lofty::prelude::*;
-    use lofty::probe::Probe;
-
-    let tagged_file = Probe::open(audio_path)
-        .map_err(|e| format!("Failed to open file: {}", e))?
-        .read()
-        .map_err(|e| format!("Failed to read file: {}", e))?;
-
-    let tag = tagged_file
-        .primary_tag()
-        .or_else(|| tagged_file.first_tag());
-
-    if let Some(tag) = tag {
-        if let Some(pic) = tag.pictures().first() {
-            let mime = pic.mime_type().map(|m| m.as_str());
-            let hash = cache.save_cover(pic.data(), mime)?;
-            return Ok(Some(hash));
-        }
-    }
-
-    Ok(None)
-}

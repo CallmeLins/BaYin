@@ -1,8 +1,8 @@
 //! Song database operations
 
-use rusqlite::{params, Connection, Result};
+use rusqlite::{params, Connection, OptionalExtension, Result};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 #[derive(Debug, Clone)]
 pub struct SongUserStats {
@@ -135,6 +135,21 @@ const SELECT_COLUMNS: &str = "id, title, artist, album, duration, file_path, fil
         play_count, last_played_at, liked_at, created_at, updated_at";
 
 /// Get all songs from the database (fast loading, no cover data)
+pub struct LocalScanEntry {
+    pub id: String,
+    pub duration: f64,
+    pub size: i64,
+    pub modified: Option<i64>,
+}
+
+pub fn local_scan_inventory(conn: &Connection) -> Result<HashMap<String, LocalScanEntry>> {
+    let mut stmt = conn.prepare("SELECT file_path, id, duration, file_size, file_modified FROM songs WHERE source_type = 'local'")?;
+    let rows = stmt.query_map([], |row| Ok((row.get(0)?, LocalScanEntry {
+        id: row.get(1)?, duration: row.get(2)?, size: row.get(3)?, modified: row.get(4)?,
+    })))?;
+    rows.collect()
+}
+
 pub fn get_all_songs(conn: &Connection) -> Result<Vec<DbSong>> {
     let sql = format!(
         "SELECT {} FROM songs ORDER BY title COLLATE NOCASE",
@@ -353,43 +368,111 @@ pub fn get_discovery_songs(
     Ok(songs)
 }
 
-/// Get daily mix songs (weighted random based on date seed)
-pub fn get_daily_mix(conn: &Connection, _seed: i64, limit: u32) -> Result<Vec<DbSong>> {
-    // Use weighted scoring with RANDOM() for variety:
-    // - Lower play count = higher score (discovery)
-    // - Recently played = lower score (avoid repetition)
-    // - Liked songs = strong preference signal
-    // - HR/SQ = bonus
-    // - RANDOM() adds variety each call
+pub fn get_daily_mix(conn: &Connection, day: i64, limit: u32) -> Result<Vec<DbSong>> {
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
+    let snapshot: Option<String> = conn.query_row(
+        "SELECT song_ids FROM daily_mix_snapshots WHERE day = ?1 AND song_limit = ?2",
+        params![day, limit],
+        |row| row.get(0),
+    ).optional()?;
+    if let Some(ids) = snapshot.and_then(|snapshot| serde_json::from_str::<Vec<String>>(&snapshot).ok()) {
+        let songs = daily_mix_songs(conn, &ids)?;
+        if !songs.is_empty() && songs.len() == ids.len() {
+            return Ok(songs);
+        }
+    }
 
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
+        .map(|elapsed| elapsed.as_secs() as i64)
         .unwrap_or(0);
-    let thirty_days_ago = now - 30 * 86400;
-
-    let sql = format!(
-        "SELECT {} FROM songs 
-         ORDER BY 
-           (10 - MIN(play_count, 10)) * 3.0 + 
-           (CASE WHEN last_played_at IS NULL THEN 5.0 
-                 WHEN last_played_at < ?1 THEN 3.0 
-                 ELSE 0.0 END) +
-           (CASE WHEN liked_at IS NOT NULL THEN 8.0 ELSE 0.0 END) +
-           (CASE WHEN is_hr = 1 THEN 2.0 WHEN is_sq = 1 THEN 1.0 ELSE 0.0 END) +
-           (ABS(RANDOM()) % 100) / 100.0
-         DESC 
-         LIMIT ?2",
-        SELECT_COLUMNS
-    );
-
-    let mut stmt = conn.prepare(&sql)?;
-
-    let songs = stmt
-        .query_map(params![thirty_days_ago, limit], row_to_db_song)?
-        .collect::<Result<Vec<_>>>()?;
-
+    let ids = build_daily_mix(conn, day, now, limit as usize)?;
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let snapshot = serde_json::to_string(&ids)
+        .map_err(|err| rusqlite::Error::ToSqlConversionFailure(Box::new(err)))?;
+    let tx = conn.unchecked_transaction()?;
+    tx.execute("DELETE FROM daily_mix_snapshots WHERE day <> ?1", [day])?;
+    tx.execute(
+        "INSERT OR REPLACE INTO daily_mix_snapshots (day, song_limit, song_ids) VALUES (?1, ?2, ?3)",
+        params![day, limit, snapshot],
+    )?;
+    let songs = daily_mix_songs(&tx, &ids)?;
+    tx.commit()?;
     Ok(songs)
+}
+
+fn daily_mix_songs(conn: &Connection, ids: &[String]) -> Result<Vec<DbSong>> {
+    let mut by_id = conn.prepare(&format!("SELECT {SELECT_COLUMNS} FROM songs WHERE id = ?1"))?;
+    let mut songs = Vec::with_capacity(ids.len());
+    for id in ids {
+        if let Some(song) = by_id.query_row([id], row_to_db_song).optional()? {
+            songs.push(song);
+        }
+    }
+    Ok(songs)
+}
+
+fn build_daily_mix(conn: &Connection, day: i64, now: i64, limit: usize) -> Result<Vec<String>> {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+
+    struct Candidate {
+        id: String,
+        artist: String,
+        discovery: bool,
+        rank: f64,
+    }
+    let mut stmt = conn.prepare(
+        "SELECT id, artist, play_count, last_played_at, liked_at IS NOT NULL,
+                COALESCE(is_hr, 0), COALESCE(is_sq, 0) FROM songs",
+    )?;
+    let mut candidates = stmt.query_map([], |row| {
+        let id: String = row.get(0)?;
+        let artist: String = row.get(1)?;
+        let plays: i64 = row.get(2)?;
+        let last_played: Option<i64> = row.get(3)?;
+        let liked: bool = row.get(4)?;
+        let hr: bool = row.get(5)?;
+        let sq: bool = row.get(6)?;
+        let mut hash = DefaultHasher::new();
+        (day, &id).hash(&mut hash);
+        let draw = ((hash.finish() >> 12) + 1) as f64 / ((1_u64 << 52) + 1) as f64;
+        let recency = if last_played.is_some_and(|time| time >= now - 7 * 86400) { 0.35 } else { 1.0 };
+        let weight = (1.0 + if liked { 2.0 } else { 0.0 }
+            + if hr || sq { 0.25 } else { 0.0 }
+            + (1.0 / (1.0 + plays.max(0) as f64))) * recency;
+        Ok(Candidate {
+            id, artist: artist.trim().to_lowercase(), discovery: plays <= 2,
+            rank: -draw.ln() / weight,
+        })
+    })?.collect::<Result<Vec<_>>>()?;
+    candidates.sort_unstable_by(|left, right| left.rank.total_cmp(&right.rank).then_with(|| left.id.cmp(&right.id)));
+
+    let mut selected = HashSet::new();
+    let mut artists = HashMap::new();
+    let quota = (limit * 3 + 9) / 10;
+    for (cap, discoveries_only, target) in [
+        (1, true, quota), (2, true, quota), (usize::MAX, true, quota),
+        (1, false, limit), (2, false, limit), (usize::MAX, false, limit),
+    ] {
+        for candidate in &candidates {
+            if selected.len() >= target {
+                break;
+            }
+            if selected.contains(candidate.id.as_str()) || (discoveries_only && !candidate.discovery) {
+                continue;
+            }
+            let count = artists.entry(candidate.artist.as_str()).or_insert(0);
+            if *count < cap {
+                *count += 1;
+                selected.insert(candidate.id.as_str());
+            }
+        }
+    }
+    Ok(candidates.iter().filter(|candidate| selected.contains(candidate.id.as_str())).map(|candidate| candidate.id.clone()).collect())
 }
 
 /// Save songs to database in batches (within a transaction)
@@ -997,6 +1080,36 @@ mod tests {
             "id": id, "title": title, "artist": "Artist", "album": "Album", "duration": 1,
             "filePath": "", "createdAt": 100
         })).unwrap()
+    }
+
+    #[test]
+    fn daily_mix_is_stable_and_balances_artists_and_new_tracks() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        crate::db::init_db(&conn).unwrap();
+        let mut inputs = Vec::new();
+        for artist in 0..16 {
+            for track in 0..4 {
+                let mut input = song(&format!("{artist}-{track}"), "Test song");
+                input.artist = format!("Artist {artist}");
+                inputs.push(input);
+            }
+        }
+        save_songs(&mut conn, &inputs, "local", None).unwrap();
+        conn.execute("UPDATE songs SET play_count = 30 WHERE id NOT LIKE '%-0'", []).unwrap();
+        let ids = |songs: &[DbSong]| songs.iter().map(|song| song.id.clone()).collect::<Vec<_>>();
+        let first = get_daily_mix(&conn, 100, 10).unwrap();
+        assert_eq!(first.len(), 10);
+        assert_eq!(first.iter().map(|song| &song.artist).collect::<HashSet<_>>().len(), 10);
+        assert!(first.iter().filter(|song| song.play_count <= 2).count() >= 3);
+        for track in &first {
+            record_play(&conn, &track.id).unwrap();
+        }
+        assert_eq!(ids(&get_daily_mix(&conn, 100, 10).unwrap()), ids(&first));
+        conn.execute("DELETE FROM songs WHERE id = ?1", [&first[0].id]).unwrap();
+        let repaired = get_daily_mix(&conn, 100, 10).unwrap();
+        assert_eq!(repaired.len(), 10);
+        assert!(!ids(&repaired).contains(&first[0].id));
+        assert_ne!(ids(&get_daily_mix(&conn, 101, 10).unwrap()), ids(&repaired));
     }
 
     #[test]

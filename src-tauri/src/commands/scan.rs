@@ -16,8 +16,7 @@ use crate::models::{
     LocalScanOptions, ScanMode, ScanPhase, ScanProgress, ScanResult, StreamScanOptions,
 };
 use crate::source::scan::control::ScanControl;
-use crate::utils::audio::{is_audio_file, read_metadata_with_mtime};
-use crate::utils::cover::extract_and_cache_cover;
+use crate::utils::audio::{is_audio_file, read_metadata_with_cover};
 
 #[derive(Default)]
 pub struct ManualScanState(Mutex<Option<(String, ScanControl)>>);
@@ -76,11 +75,13 @@ pub async fn scan_local_to_db(
         .map_err(|err| format!("本地扫描任务失败: {err}"))?
 }
 
-fn scan_local_blocking(
+pub(crate) fn scan_local_blocking(
     app: &AppHandle,
     options: LocalScanOptions,
     control: &ScanControl,
 ) -> Result<ScanResult, String> {
+    static LOCAL_SCAN: Mutex<()> = Mutex::new(());
+    let _scan = LOCAL_SCAN.lock().map_err(|err| err.to_string())?;
     control.check()?;
     let db = app.state::<DbState>();
     let cover_cache = app.state::<CoverCacheState>();
@@ -205,6 +206,10 @@ fn scan_local_blocking(
 
     match options.mode {
         ScanMode::Incremental => {
+            let existing = {
+                let conn = db.0.lock().map_err(|err| err.to_string())?;
+                db::songs::local_scan_inventory(&conn).map_err(|err| err.to_string())?
+            };
             emit_progress(
                 &app,
                 &ScanProgress {
@@ -217,48 +222,22 @@ fn scan_local_blocking(
                 },
             );
 
-            // Get existing files from DB with their modification times
-            let existing_files: HashMap<String, Option<i64>> = {
-                let conn = db.0.lock().map_err(|e| e.to_string())?;
-                let songs = db::songs::get_all_songs(&conn).map_err(|e| e.to_string())?;
-                songs
-                    .into_iter()
-                    .filter(|s| s.source_type == "local")
-                    .map(|s| (s.file_path, s.file_modified))
-                    .collect()
-            };
-
             // Filter to only files that are new or modified
             files_to_scan = audio_paths
                 .into_iter()
                 .take_while(|_| control.check().is_ok())
                 .filter(|path| {
                     let path_str = path.to_string_lossy().to_string();
-                    match existing_files.get(&path_str) {
-                        Some(Some(db_mtime)) => {
-                            // File exists in DB, check if modified
-                            match std::fs::metadata(path) {
-                                Ok(meta) => match meta.modified() {
-                                    Ok(mtime) => {
-                                        let file_mtime = mtime
-                                            .duration_since(std::time::UNIX_EPOCH)
-                                            .map(|d| d.as_secs() as i64)
-                                            .unwrap_or(0);
-                                        if file_mtime != *db_mtime {
-                                            true // File modified, rescan
-                                        } else {
-                                            skipped_count += 1;
-                                            false // File unchanged, skip
-                                        }
-                                    }
-                                    Err(_) => true,
-                                },
-                                Err(_) => true,
-                            }
-                        }
-                        Some(None) => true, // No mtime in DB, rescan
-                        None => true,       // New file
-                    }
+                    let unchanged = existing.get(&path_str).is_some_and(|song| {
+                        std::fs::metadata(path).ok().is_some_and(|metadata| {
+                            let modified = metadata.modified().ok().and_then(|mtime| {
+                                mtime.duration_since(std::time::UNIX_EPOCH).ok().map(|elapsed| elapsed.as_secs() as i64)
+                            });
+                            same_file_revision(song.modified, modified) && song.size == metadata.len() as i64
+                        })
+                    });
+                    skipped_count += usize::from(unchanged);
+                    !unchanged
                 })
                 .collect();
         }
@@ -286,12 +265,13 @@ fn scan_local_blocking(
     let processed_count = Arc::new(AtomicUsize::new(0));
     let error_count = Arc::new(AtomicUsize::new(0));
     let cache_clone = cache.clone();
+    let filtered = Mutex::new(HashSet::new());
 
     let songs: Vec<SongInput> = files_to_scan
         .par_iter()
         .filter_map(|path| {
             control.check().ok()?;
-            let result = read_metadata_with_mtime(path);
+            let result = read_metadata_with_cover(path, &cache_clone, min_duration);
             let processed = processed_count.fetch_add(1, Ordering::Relaxed) + 1;
 
             // Emit progress every 50 files
@@ -310,14 +290,12 @@ fn scan_local_blocking(
             }
 
             match result {
-                Ok(song) => {
+                Ok((song, cover_hash)) => {
                     // Skip short audio if configured
                     if min_duration > 0.0 && song.duration < min_duration {
+                        filtered.lock().unwrap_or_else(|err| err.into_inner()).insert(song.file_path);
                         return None;
                     }
-
-                    // Extract and cache cover, get hash
-                    let cover_hash = extract_and_cache_cover(path, &cache_clone).ok().flatten();
 
                     Some(SongInput {
                         id: song.id,
@@ -375,12 +353,10 @@ fn scan_local_blocking(
     let (added_count, updated_count, removed_count, total_songs) = {
         let mut conn = db.0.lock().map_err(|e| e.to_string())?;
         control.check()?;
-        let existing = db::songs::get_all_songs(&conn).map_err(|err| err.to_string())?;
-        let existing_paths: HashSet<_> = existing.iter().filter(|song| song.source_type == "local")
-            .map(|song| song.file_path.as_str()).collect();
-        let updated_count = songs.iter().filter(|song| existing_paths.contains(song.file_path.as_str())).count();
+        let current_inventory = db::songs::local_scan_inventory(&conn).map_err(|err| err.to_string())?;
+        let updated_count = songs.iter().filter(|song| current_inventory.contains_key(&song.file_path)).count();
         let remove_ids = if can_remove {
-            local_removals(&existing, &songs, &inventory, &options)
+            local_removals(&current_inventory, &songs, &inventory, &filtered.into_inner().unwrap_or_else(|err| err.into_inner()), &options)
         } else {
             Vec::new()
         };
@@ -465,23 +441,25 @@ fn collect_local_audio_paths(directories: &[String], control: &ScanControl) -> R
 }
 
 fn local_removals(
-    existing: &[db::songs::DbSong],
+    existing: &HashMap<String, db::songs::LocalScanEntry>,
     scanned: &[SongInput],
     inventory: &HashSet<String>,
+    filtered: &HashSet<String>,
     options: &LocalScanOptions,
 ) -> Vec<String> {
     let scanned_ids: HashSet<_> = scanned.iter().map(|song| song.id.as_str()).collect();
-    existing.iter().filter(|song| song.source_type == "local" && !scanned_ids.contains(song.id.as_str()))
-        .filter(|song| match options.mode {
+    let min_duration = options.min_duration.unwrap_or(0.0);
+    existing.iter().filter(|(_, song)| !scanned_ids.contains(song.id.as_str()))
+        .filter(|(file, song)| match options.mode {
             ScanMode::Full => true,
             ScanMode::Incremental => {
-                let path = Path::new(&song.file_path);
-                options.directories.iter().any(|directory| path.starts_with(directory))
-                    && !inventory.contains(&song.file_path)
-                    && matches!(path.try_exists(), Ok(false))
+                let path = Path::new(file);
+                (!inventory.contains(*file) && !options.directories.iter().any(|directory| path.starts_with(directory)))
+                    || (inventory.contains(*file) && (filtered.contains(*file) || song.duration < min_duration))
+                    || (!inventory.contains(*file) && matches!(path.try_exists(), Ok(false)))
             }
         })
-        .map(|song| song.id.clone()).collect()
+        .map(|(_, song)| song.id.clone()).collect()
 }
 
 /// Scan stream servers to database
@@ -819,7 +797,7 @@ fn same_file_revision(previous: Option<i64>, current: Option<i64>) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{collect_local_audio_paths, same_file_revision, ScanControl};
+    use super::*;
 
     #[test]
     fn a_missing_scan_root_does_not_produce_an_empty_inventory() {
@@ -841,5 +819,29 @@ mod tests {
         assert!(!same_file_revision(Some(1), None));
         assert!(!same_file_revision(Some(1), Some(2)));
         assert!(same_file_revision(Some(1), Some(1)));
+    }
+
+    #[test]
+    fn incremental_scan_reconciles_short_tracks_and_disabled_roots() {
+        let root = Path::new("library");
+        let short = root.join("short.flac").to_string_lossy().into_owned();
+        let changed = root.join("changed.flac").to_string_lossy().into_owned();
+        let kept = root.join("kept.flac").to_string_lossy().into_owned();
+        let missing = root.join(format!("missing-{:032x}.flac", rand::random::<u128>())).to_string_lossy().into_owned();
+        let existing = [
+            (short.clone(), "short", 20.0), (changed.clone(), "changed", 100.0),
+            (kept.clone(), "kept", 100.0), (missing, "missing", 100.0),
+            ("disabled/track.flac".into(), "disabled", 100.0),
+        ].into_iter().map(|(path, id, duration)| (path, db::songs::LocalScanEntry {
+            id: id.into(), duration, size: 100, modified: Some(1),
+        })).collect();
+        let inventory = HashSet::from([short, changed.clone(), kept]);
+        let filtered = HashSet::from([changed]);
+        let options = LocalScanOptions {
+            directories: vec!["library".into()], mode: ScanMode::Incremental,
+            min_duration: Some(60.0), batch_size: 50, resume: false,
+        };
+        let removed: HashSet<_> = local_removals(&existing, &[], &inventory, &filtered, &options).into_iter().collect();
+        assert_eq!(removed, HashSet::from(["short".into(), "changed".into(), "missing".into(), "disabled".into()]));
     }
 }

@@ -504,13 +504,8 @@ pub struct HomeRecommendations {
 pub fn db_get_home_recommendations(db: State<'_, DbState>) -> Result<HomeRecommendations, String> {
     let conn = db.0.lock().map_err(|e| e.to_string())?;
 
-    // Use date-based seed for daily mix (same result all day)
-    let today = chrono::Local::now().format("%Y%m%d").to_string();
-    let seed: i64 = today
-        .chars()
-        .fold(0i64, |acc, c| acc.wrapping_mul(31).wrapping_add(c as i64));
-
-    let daily_mix = db::songs::get_daily_mix(&conn, seed, 10).map_err(|e| e.to_string())?;
+    let day = i64::from(chrono::Datelike::num_days_from_ce(&chrono::Local::now().date_naive()));
+    let daily_mix = db::songs::get_daily_mix(&conn, day, 10).map_err(|e| e.to_string())?;
     let recently_played = db::songs::get_recently_played(&conn, 10).map_err(|e| e.to_string())?;
     let newly_added = db::songs::get_newly_added(&conn, 90, 10).map_err(|e| e.to_string())?;
     let discovery = db::songs::get_discovery_songs(&conn, 5, 10).map_err(|e| e.to_string())?;

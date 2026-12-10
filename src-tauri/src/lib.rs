@@ -131,9 +131,8 @@ use commands::{
 use db::DbState;
 #[cfg(target_os = "windows")]
 use desktop_glass::set_desktop_glass;
-use rayon::iter::{IntoParallelRefIterator, ParallelIterator};
 use std::sync::Mutex;
-use tauri::{Emitter, Manager};
+use tauri::Manager;
 use utils::cover::CoverCache;
 
 #[cfg(desktop)]
@@ -476,153 +475,9 @@ pub fn run() {
                             resume: false,
                         };
 
-                        // Run incremental local scan. Keep it isolated so early returns don't prevent starting the watcher.
-                        (|| {
-                            let db_state2: tauri::State<'_, DbState> = app_handle.state();
-                            // Collect files
-                            let mut audio_paths = Vec::new();
-                            for dir in &options.directories {
-                                let dir_path = std::path::Path::new(dir);
-                                if !dir_path.exists() {
-                                    continue;
-                                }
-                                for entry in walkdir::WalkDir::new(dir_path)
-                                    .follow_links(true)
-                                    .into_iter()
-                                    .filter_map(|e| e.ok())
-                                {
-                                    let path = entry.path();
-                                    if path.is_file() && utils::audio::is_audio_file(path) {
-                                        audio_paths.push(path.to_path_buf());
-                                    }
-                                }
-                            }
-
-                            // Check for changes (incremental)
-                            let existing_files: std::collections::HashMap<String, Option<i64>> = {
-                                let conn = match db_state2.0.lock() {
-                                    Ok(c) => c,
-                                    Err(_) => return,
-                                };
-                                let songs = db::songs::get_all_songs(&conn).unwrap_or_default();
-                                songs
-                                    .into_iter()
-                                    .filter(|s| s.source_type == "local")
-                                    .map(|s| (s.file_path, s.file_modified))
-                                    .collect()
-                            };
-
-                            let min_dur = options.min_duration.unwrap_or(0.0);
-                            let mut new_or_changed = Vec::new();
-
-                            for path in &audio_paths {
-                                let path_str = path.to_string_lossy().to_string();
-                                let needs_scan = match existing_files.get(&path_str) {
-                                    Some(Some(db_mtime)) => {
-                                        match std::fs::metadata(path) {
-                                            Ok(meta) => match meta.modified() {
-                                                Ok(mtime) => {
-                                                    let file_mtime = mtime
-                                                        .duration_since(std::time::UNIX_EPOCH)
-                                                        .map(|d| d.as_secs() as i64)
-                                                        .unwrap_or(0);
-                                                    file_mtime > *db_mtime
-                                                }
-                                                Err(_) => true,
-                                            },
-                                            Err(_) => true,
-                                        }
-                                    }
-                                    _ => true,
-                                };
-
-                                if needs_scan {
-                                    new_or_changed.push(path.clone());
-                                }
-                            }
-
-                            // Only proceed if there are changes or deleted files
-                            let disk_paths: std::collections::HashSet<String> = audio_paths
-                                .iter()
-                                .map(|p| p.to_string_lossy().to_string())
-                                .collect();
-                            let deleted_ids: Vec<String> = existing_files
-                                .keys()
-                                .filter(|k| !disk_paths.contains(k.as_str()))
-                                .cloned()
-                                .collect();
-
-                            if new_or_changed.is_empty() && deleted_ids.is_empty() {
-                                return; // No changes, skip
-                            }
-
-                            // Get cover cache for use in parallel processing
-                            let cover_cache_state: tauri::State<'_, CoverCacheState> = app_handle.state();
-                            let cover_cache = match cover_cache_state.0.lock() {
-                                Ok(c) => c.clone_arc(),
-                                Err(_) => return,
-                            };
-
-                            // Scan new/changed files
-                            let song_inputs: Vec<db::SongInput> = new_or_changed
-                                .par_iter()
-                                .filter_map(|path| {
-                                    match utils::audio::read_metadata_with_mtime(path) {
-                                        Ok(song) => {
-                                            if min_dur > 0.0 && song.duration < min_dur {
-                                                return None;
-                                            }
-                                            // Extract and cache cover
-                                            let cover_hash = utils::cover::extract_and_cache_cover(path, &cover_cache).ok().flatten();
-                                            Some(db::SongInput {
-                                                id: song.id,
-                                                title: song.title,
-                                                artist: song.artist,
-                                                album: song.album,
-                                                duration: song.duration,
-                                                file_path: song.file_path,
-                                                file_size: song.file_size as i64,
-                                                is_hr: song.is_hr,
-                                                is_sq: song.is_sq,
-                                                cover_hash,
-                                                server_song_id: None,
-                                                stream_info: None,
-                                                file_modified: Some(song.file_modified),
-                                                format: song.format,
-                                                bit_depth: song.bit_depth,
-                                                sample_rate: song.sample_rate,
-                                                bitrate: song.bitrate,
-                                                channels: song.channels,
-                                                lyrics: None,
-                                                created_at: None,
-                                            })
-                                        }
-                                        Err(_) => None,
-                                    }
-                                })
-                                .collect();
-
-                            // Write to DB
-                            {
-                                let mut conn = match db_state2.0.lock() {
-                                    Ok(c) => c,
-                                    Err(_) => return,
-                                };
-                                // Save new/changed songs
-                                if !song_inputs.is_empty() {
-                                    let _ = db::songs::save_songs(&mut conn, &song_inputs, "local", None);
-                                }
-                                // Delete removed files
-                                for id in &deleted_ids {
-                                    let _ = conn.execute("DELETE FROM songs WHERE file_path = ?1 AND source_type = 'local'", [id]);
-                                }
-                            }
-
-                            // Emit library-updated event
-                            if !song_inputs.is_empty() || !deleted_ids.is_empty() {
-                                let _ = app_handle.emit("library-updated", ());
-                            }
-                        })();
+                        if let Err(err) = commands::scan_local_blocking(&app_handle, options, &Default::default()) {
+                            log::warn!("启动增量扫描未完成: {err}");
+                        }
 
                         // Start file watcher after scan completes (desktop only)
                         #[cfg(desktop)]

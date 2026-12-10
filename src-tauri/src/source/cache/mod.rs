@@ -7,8 +7,7 @@
 //! - `RangeCache`：以 `(server_id, song_id)` 为键，磁盘稀疏文件 + 「已缓存区间表」。
 //! - `RangeFetchPriority`：区分用户主动 vs 后台预热（预热队列尚未接入）。
 //!
-//! 实现见 `range_cache::RangeCacheStore`：区间表随每次写入落到 `.idx`（重启可复用），
-//! 写入后按 LRU 收敛到 `max_bytes` 以内。
+//! 播放侧使用有界队列批量持久化数据和 `.idx`；写入后按 LRU 收敛到 `max_bytes`。
 
 pub mod range_cache;
 
@@ -66,11 +65,50 @@ impl Default for CacheConfig {
 // 播放层经 `range_cache_global` 做写透持久化。
 // ---------------------------------------------------------------------------
 
-use std::sync::{OnceLock, RwLock};
+use std::sync::{atomic::{AtomicU64, Ordering}, mpsc, Arc, OnceLock, RwLock};
 
 use self::range_cache::RangeCacheStore;
 
 static GLOBAL_RANGE: OnceLock<RwLock<Option<RangeCacheStore>>> = OnceLock::new();
+static RANGE_GENERATION: AtomicU64 = AtomicU64::new(0);
+static RANGE_WRITES: OnceLock<Option<mpsc::SyncSender<RangeWrite>>> = OnceLock::new();
+pub(crate) const RANGE_WRITE_BATCH: usize = 512 * 1024;
+
+struct RangeWrite {
+    identity: Arc<((String, String), StreamRevision)>,
+    generation: u64,
+    offset: u64,
+    bytes: Vec<u8>,
+}
+
+pub(crate) fn range_write_generation() -> Option<u64> {
+    let cache = range_global().try_read().ok()?;
+    cache.as_ref().filter(|store| store.enabled())?;
+    Some(RANGE_GENERATION.load(Ordering::Relaxed))
+}
+
+pub(crate) fn queue_range_write(
+    identity: Arc<((String, String), StreamRevision)>,
+    generation: u64,
+    offset: u64,
+    bytes: Vec<u8>,
+) {
+    if bytes.is_empty() || generation != RANGE_GENERATION.load(Ordering::Relaxed) {
+        return;
+    }
+    let sender = RANGE_WRITES.get_or_init(|| {
+        let (sender, receiver) = mpsc::sync_channel::<RangeWrite>(8);
+        std::thread::Builder::new().name("range-cache-writer".into()).spawn(move || {
+            while let Ok(write) = receiver.recv() {
+                let ((server_id, song_id), revision) = write.identity.as_ref();
+                write_range_if_current(write.generation, server_id, song_id, write.offset, &write.bytes, revision);
+            }
+        }).ok().map(|_| sender)
+    });
+    if let Some(sender) = sender {
+        let _ = sender.try_send(RangeWrite { identity, generation, offset, bytes });
+    }
+}
 
 fn range_global() -> &'static RwLock<Option<RangeCacheStore>> {
     GLOBAL_RANGE.get_or_init(|| RwLock::new(None))
@@ -80,6 +118,7 @@ fn range_global() -> &'static RwLock<Option<RangeCacheStore>> {
 /// 初始化进程级 Range 稀疏缓存。禁用时可传 enabled=false（写入路径自动跳过）。
 pub fn init_range_global(root: &std::path::Path, enabled: bool, max_bytes: u64) {
     let mut guard = range_global().write().unwrap_or_else(|err| err.into_inner());
+    RANGE_GENERATION.fetch_add(1, Ordering::Relaxed);
     *guard = Some(RangeCacheStore::new(
         root,
         CacheConfig {
@@ -100,12 +139,20 @@ fn range_cache_enabled() -> bool {
 
 /// 写透：把播放线程收到的一段字节写入进程级 Range 缓存。幂等、失败静默
 /// （缓存是尽力而为，不得影响播放）。
-pub(crate) fn range_cache_write(server_id: &str, song_id: &str, offset: u64, data: &[u8], revision: &StreamRevision) {
+fn write_range_if_current(generation: u64, server_id: &str, song_id: &str, offset: u64, data: &[u8], revision: &StreamRevision) {
     if let Ok(guard) = range_global().read() {
+        if generation != RANGE_GENERATION.load(Ordering::Relaxed) {
+            return;
+        }
         if let Some(store) = guard.as_ref().filter(|store| store.enabled()) {
             store.write_revision(server_id, song_id, offset, data, Some(revision));
         }
     }
+}
+
+#[cfg(test)]
+fn range_cache_write(server_id: &str, song_id: &str, offset: u64, data: &[u8], revision: &StreamRevision) {
+    write_range_if_current(RANGE_GENERATION.load(Ordering::Relaxed), server_id, song_id, offset, data, revision);
 }
 
 /// 取进程级 Range 缓存的「从 0 起连续前缀」：播放层据此判断能否跳过 HTTP。
@@ -131,10 +178,11 @@ pub(crate) fn range_cache_prefix_file(
 /// 必须经这里清，而不是直接删 `range/` 目录：内存里的区间表不清，进程会继续
 /// 以为那些字节还在，容量统计也会算上已经不存在的数据。
 pub fn range_cache_clear() -> u64 {
-    let guard = match range_global().read() {
+    let guard = match range_global().write() {
         Ok(g) => g,
         Err(p) => p.into_inner(),
     };
+    RANGE_GENERATION.fetch_add(1, Ordering::Relaxed);
     guard.as_ref().map(|s| s.evict_all()).unwrap_or(0)
 }
 
@@ -171,6 +219,11 @@ mod tests {
                 RangeRead::Miss { .. } => panic!("write-through should make the span readable"),
             }
         }
+
+        let old_generation = range_write_generation().unwrap();
+        assert_eq!(range_cache_clear(), 16);
+        write_range_if_current(old_generation, "srvX", "songY", 0, b"stale", &revision);
+        assert!(range_cache_prefix_file("srvX", "songY").is_none());
 
         // 关闭后：写透不再落盘，read 保持未命中。
         init_range_global(&dir, false, 2 << 20);
