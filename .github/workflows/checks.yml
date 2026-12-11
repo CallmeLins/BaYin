@@ -73,6 +73,9 @@ jobs:
       - name: Android SDK
         if: endsWith(matrix.target, 'android') || endsWith(matrix.target, 'androideabi')
         uses: android-actions/setup-android@v3
+        with:
+          packages: platform-tools
+          log-accepted-android-sdk-licenses: false
       - name: iOS SDK
         if: matrix.target == 'aarch64-apple-ios'
         run: |
