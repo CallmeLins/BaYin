@@ -1,6 +1,10 @@
 name: Checks
 
 on:
+  workflow_call:
+    secrets:
+      PAT_TOKEN:
+        required: true
   pull_request:
   push:
     branches: [main]
@@ -9,48 +13,109 @@ permissions:
   contents: read
 
 jobs:
+  playback-core:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test --locked --manifest-path src-tauri/Cargo.toml -p bayin-playback
+
   check:
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
-    runs-on: windows-2022
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-2022
+            target: x86_64-pc-windows-msvc
+          - os: windows-2022
+            target: aarch64-pc-windows-msvc
+          - os: macos-15
+            target: aarch64-apple-darwin
+          - os: macos-15
+            target: x86_64-apple-darwin
+          - os: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+          - os: ubuntu-24.04
+            target: aarch64-linux-android
+          - os: ubuntu-24.04
+            target: armv7-linux-androideabi
+          - os: ubuntu-24.04
+            target: x86_64-linux-android
+          - os: macos-15
+            target: aarch64-apple-ios
     steps:
       - name: Checkout BaYin
         uses: actions/checkout@v4
         with:
           token: ${{ github.token }}
           persist-credentials: false
-      - name: Resolve BaYinUI revision
-        id: ui-revision
-        shell: bash
-        env:
-          PAT_TOKEN: ${{ secrets.PAT_TOKEN }}
-        run: |
-          if [ -z "$PAT_TOKEN" ]; then
-            echo '::error::Configure the PAT_TOKEN Actions secret with Contents: Read access to the private BaYinUI repository.'
-            exit 1
-          fi
-          revision=$(git rev-parse --verify HEAD:src-ui)
-          echo "sha=$revision" >> "$GITHUB_OUTPUT"
       - name: Checkout BaYinUI
-        uses: actions/checkout@v4
+        uses: ./.github/actions/checkout-ui
         with:
-          repository: CallmeLins/BaYinUI
-          ref: ${{ steps.ui-revision.outputs.sha }}
-          path: src-ui
           token: ${{ secrets.PAT_TOKEN }}
-          persist-credentials: false
       - uses: actions/setup-node@v4
         with:
           node-version: '20'
           cache: npm
           cache-dependency-path: src-ui/package-lock.json
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - name: Linux system libraries
+        if: matrix.target == 'x86_64-unknown-linux-gnu'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libasound2-dev
+      - name: Android SDK
+        if: endsWith(matrix.target, 'android') || endsWith(matrix.target, 'androideabi')
+        uses: android-actions/setup-android@v3
+      - name: iOS SDK
+        if: matrix.target == 'aarch64-apple-ios'
+        run: |
+          echo "SDKROOT=$(xcrun --sdk iphoneos --show-sdk-path)" >> "$GITHUB_ENV"
+          echo 'IPHONEOS_DEPLOYMENT_TARGET=15.0' >> "$GITHUB_ENV"
+      - name: Android toolchain
+        if: endsWith(matrix.target, 'android') || endsWith(matrix.target, 'androideabi')
+        env:
+          RUST_TARGET: ${{ matrix.target }}
+        run: |
+          sdkmanager --install 'ndk;26.3.11579264'
+          ndk="$ANDROID_HOME/ndk/26.3.11579264"
+          bin="$ndk/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          case "$RUST_TARGET" in
+            armv7-linux-androideabi) clang_target=armv7a-linux-androideabi ;;
+            *) clang_target="$RUST_TARGET" ;;
+          esac
+          suffix="${RUST_TARGET//-/_}"
+          {
+            echo "ANDROID_NDK_HOME=$ndk"
+            echo "NDK_HOME=$ndk"
+            echo "CC_$suffix=$bin/${clang_target}24-clang"
+            echo "CXX_$suffix=$bin/${clang_target}24-clang++"
+            echo "AR_$suffix=$bin/llvm-ar"
+            echo "CARGO_TARGET_${suffix^^}_LINKER=$bin/${clang_target}24-clang"
+          } >> "$GITHUB_ENV"
       - uses: swatinem/rust-cache@v2
         with:
           workspaces: ./src-tauri -> target
+          key: ${{ matrix.target }}
       - name: Regenerate Tauri edge-to-edge permissions
-        run: cargo clean --locked --manifest-path src-tauri/Cargo.toml -p tauri-plugin-edge-to-edge
+        run: cargo clean --locked --manifest-path src-tauri/Cargo.toml -p tauri-plugin-edge-to-edge --target ${{ matrix.target }}
       - run: npm ci
         working-directory: src-ui
       - run: npm run build
         working-directory: src-ui
-      - run: cargo test --locked --manifest-path src-tauri/Cargo.toml --workspace
+      - name: Playback contract
+        if: matrix.target == 'x86_64-pc-windows-msvc'
+        run: npm run test:playback-contract
+        working-directory: src-ui
+      - name: Native Windows tests
+        if: matrix.target == 'x86_64-pc-windows-msvc'
+        run: cargo test --locked --manifest-path src-tauri/Cargo.toml --workspace --target ${{ matrix.target }}
+      - name: Platform compile check
+        if: matrix.target != 'x86_64-pc-windows-msvc'
+        run: cargo check --locked --manifest-path src-tauri/Cargo.toml --workspace --target ${{ matrix.target }}

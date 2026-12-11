@@ -38,4 +38,5 @@ pub enum MediaControlEventType {
     Next,
     Previous,
     SeekTo(f64),
+    RefreshOutput,
 }

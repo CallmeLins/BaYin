@@ -122,13 +122,13 @@ pub fn create_tray(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
         .menu(&menu)
         .on_menu_event(|app, event| match event.id().as_ref() {
             "play_pause" => {
-                let _ = app.emit("tray:command", serde_json::json!({"command": "toggle_play"}));
+                crate::playback_control::system_action(app, bayin_system_media::models::MediaControlEventType::PlayPause);
             }
             "previous" => {
-                let _ = app.emit("tray:command", serde_json::json!({"command": "previous"}));
+                crate::playback_control::system_action(app, bayin_system_media::models::MediaControlEventType::Previous);
             }
             "next" => {
-                let _ = app.emit("tray:command", serde_json::json!({"command": "next"}));
+                crate::playback_control::system_action(app, bayin_system_media::models::MediaControlEventType::Next);
             }
             "toggle_mute" => {
                 let muted = {

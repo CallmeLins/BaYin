@@ -1,0 +1,28 @@
+name: Checkout BaYinUI
+description: Checkout the exact private UI revision recorded by BaYin
+inputs:
+  token:
+    description: Token with Contents read access to BaYinUI
+    required: true
+runs:
+  using: composite
+  steps:
+    - name: Resolve BaYinUI revision
+      id: ui-revision
+      shell: bash
+      env:
+        PAT_TOKEN: ${{ inputs.token }}
+      run: |
+        if [ -z "$PAT_TOKEN" ]; then
+          echo '::error::Configure the PAT_TOKEN Actions secret with Contents: Read access to the private BaYinUI repository.'
+          exit 1
+        fi
+        revision=$(git rev-parse --verify HEAD:src-ui)
+        echo "sha=$revision" >> "$GITHUB_OUTPUT"
+    - uses: actions/checkout@v4
+      with:
+        repository: CallmeLins/BaYinUI
+        ref: ${{ steps.ui-revision.outputs.sha }}
+        path: src-ui
+        token: ${{ inputs.token }}
+        persist-credentials: false

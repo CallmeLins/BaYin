@@ -1,0 +1,20 @@
+{
+  "navigation": [
+    { "len": 0, "current": 0, "mode": "sequence", "direction": "next", "random": 0, "expected": null },
+    { "len": 4, "current": 3, "mode": "sequence", "direction": "ended", "random": 0, "expected": 0 },
+    { "len": 4, "current": 0, "mode": "sequence", "direction": "previous", "random": 0, "expected": 3 },
+    { "len": 4, "current": 2, "mode": "repeat-one", "direction": "ended", "random": 0, "expected": 2 },
+    { "len": 4, "current": 2, "mode": "repeat-one", "direction": "next", "random": 0, "expected": 3 },
+    { "len": 4, "current": 1, "mode": "shuffle", "direction": "next", "random": 0, "expected": 0 },
+    { "len": 4, "current": 1, "mode": "shuffle", "direction": "next", "random": 0.999, "expected": 3 },
+    { "len": 1, "current": 0, "mode": "shuffle", "direction": "previous", "random": 0.9, "expected": 0 }
+  ],
+  "command": {
+    "type": "restore",
+    "tracks": [{
+      "id": "test-track", "title": "Track", "artist": "Artist", "album": "Album", "durationSecs": 45.5,
+      "source": { "kind": "stream", "serverId": "nas", "songId": "song" }, "artworkRef": null, "artworkUrl": null
+    }],
+    "index": 0, "mode": "repeat-one", "positionSecs": 12.5
+  }
+}

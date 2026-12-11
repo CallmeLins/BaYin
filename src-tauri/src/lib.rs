@@ -18,20 +18,12 @@ use commands::{
     delete_background_image, get_background_image_data, save_background_image, save_background_image_base64,
     audio_enable_visualization,
     audio_get_state,
-    audio_pause,
     // Audio engine commands
-    audio_play,
-    audio_resume,
-    audio_seek,
     audio_set_eq_bands,
     audio_set_eq_enabled,
     audio_set_volume,
-    audio_stop,
-    playback_next,
-    playback_play_index,
-    playback_previous,
-    playback_set_mode,
-    playback_set_queue,
+    playback_dispatch,
+    playback_snapshot,
     cleanup_missing_songs,
     cleanup_orphaned_covers,
     clear_cover_cache,
@@ -169,7 +161,7 @@ pub fn run() {
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_clipboard_manager::init())
         .plugin(tauri_plugin_edge_to_edge::init())
-        .plugin(bayin_system_media::init())
+        .plugin(bayin_system_media::init(|app, event| playback_control::system_action(app, event)))
         .plugin(tauri_plugin_store::Builder::default().build())
         .plugin(tauri_plugin_os::init())
         .plugin(tauri_plugin_process::init());
@@ -179,6 +171,8 @@ pub fn run() {
     // 窗口状态插件仅桌面端使用（必须在窗口创建前注册）
     #[cfg(desktop)]
     let builder = builder.plugin(tauri_plugin_window_state::Builder::default().build());
+    #[cfg(target_os = "android")]
+    let builder = builder.plugin(tauri_plugin_fs::init());
 
     builder
         .invoke_handler(tauri::generate_handler![
@@ -287,11 +281,6 @@ pub fn run() {
             #[cfg(target_os = "windows")]
             set_desktop_glass,
             // 音频引擎命令
-            audio_play,
-            audio_pause,
-            audio_resume,
-            audio_stop,
-            audio_seek,
             audio_set_volume,
             audio_set_eq_bands,
             audio_set_eq_enabled,
@@ -299,11 +288,11 @@ pub fn run() {
             audio_get_state
             ,
             // Playback domain commands (queue + cross-platform control)
-            playback_set_queue,
-            playback_set_mode,
-            playback_play_index,
-            playback_next,
-            playback_previous,
+            playback_dispatch,
+            playback_snapshot,
+            commands::platform::get_platform_capabilities,
+            #[cfg(mobile)]
+            commands::platform::import_audio_document,
             // Stream playlists (remote)
             stream_get_playlists,
             stream_get_playlist_tracks,
@@ -418,7 +407,10 @@ pub fn run() {
 
             // Playback domain state (queue + play mode)
             {
-                app.manage(playback::PlaybackDomainState::new());
+                app.manage(playback::PlaybackDomainState::default());
+            }
+            if let Err(err) = bayin_system_media::prepare(app.handle()) {
+                log::warn!("System media unavailable: {err}");
             }
 
             // 桌面端：创建系统托盘

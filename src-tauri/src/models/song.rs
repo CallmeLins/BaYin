@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 
 /// 扫描到的歌曲信息，与前端 ScannedSong 接口一一对应
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ScannedSong {
     pub id: String,
@@ -38,7 +38,7 @@ pub struct ScannedSong {
 }
 
 /// 扫描选项
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ScanOptions {
     pub directories: Vec<String>,

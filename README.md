@@ -90,6 +90,8 @@ BaYin 支持所有实现了 [Navidrome](https://www.navidrome.org/)、[Jellyfin]
 
 ## 获取
 
+各平台的 CI 检查、发版范围和设备验收步骤见 [跨平台支持与验收](Docs/platform-support.md)。
+
 ### 二进制安装
 
 可以在 [Releases](https://github.com/CallmeLins/BaYin/releases) 中获取最新版本。

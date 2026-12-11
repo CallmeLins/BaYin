@@ -5,6 +5,7 @@ pub mod db;
 pub mod scan;
 pub mod audio;
 pub mod playback;
+pub mod platform;
 pub mod playlists;
 pub mod update;
 pub mod resume;

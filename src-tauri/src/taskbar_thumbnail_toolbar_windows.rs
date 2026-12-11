@@ -10,7 +10,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use tauri::Manager;
-use tauri::Emitter;
 
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
@@ -30,7 +29,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SetWindowLongPtrW, ICONINFO, GWLP_WNDPROC, HICON, WM_COMMAND,
 };
 
-use crate::audio_engine::{engine::AudioCommand, AudioEngineState};
+use crate::audio_engine::AudioEngineState;
 use crate::commands::CoverCacheState;
 use crate::playback::PlaybackDomainState;
 use crate::utils::cover::CoverSize;
@@ -44,27 +43,6 @@ static MAIN_HWND_RAW: OnceLock<isize> = OnceLock::new();
 static OLD_WNDPROC: OnceLock<isize> = OnceLock::new();
 static TASKBAR_BTN_CREATED_MSG: OnceLock<u32> = OnceLock::new();
 static TASKBAR_REINIT: AtomicBool = AtomicBool::new(false);
-
-fn emit_domain_changed(app: &tauri::AppHandle) {
-    let domain = match app.try_state::<PlaybackDomainState>() {
-        Some(s) => s,
-        None => return,
-    };
-    let (index, track_id) = {
-        let d = match domain.0.lock() {
-            Ok(s) => s,
-            Err(_) => return,
-        };
-        if d.queue.is_empty() || d.index >= d.queue.len() {
-            return;
-        }
-        (d.index, d.queue[d.index].id.clone())
-    };
-    let _ = app.emit(
-        "playback:domain_changed",
-        serde_json::json!({ "index": index, "track_id": track_id }),
-    );
-}
 
 static ICON_PREV: OnceLock<isize> = OnceLock::new();
 static ICON_NEXT: OnceLock<isize> = OnceLock::new();
@@ -324,14 +302,14 @@ fn can_navigate(app: &tauri::AppHandle) -> (bool, bool) {
         Ok(s) => s,
         Err(_) => return (false, false),
     };
-    let can = d.queue.len() > 1;
+    let can = d.tracks.len() > 1;
     (can, can)
 }
 
 fn now_playing_text(app: &tauri::AppHandle) -> Option<String> {
     let domain = app.try_state::<PlaybackDomainState>()?;
     let d = domain.0.lock().ok()?;
-    let t = d.queue.get(d.index)?;
+    let t = d.tracks.get(d.index)?;
     if t.title.is_empty() {
         return None;
     }
@@ -345,7 +323,7 @@ fn now_playing_text(app: &tauri::AppHandle) -> Option<String> {
 fn current_cover_hash(app: &tauri::AppHandle) -> Option<String> {
     let domain = app.try_state::<PlaybackDomainState>()?;
     let d = domain.0.lock().ok()?;
-    d.queue.get(d.index)?.artwork_ref.clone()
+    d.tracks.get(d.index)?.artwork_ref.clone()
 }
 
 fn hicon_from_cover_hash(app: &tauri::AppHandle, cover_hash: &str) -> Option<HICON> {
@@ -392,70 +370,16 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         if notif == THBN_CLICKED {
             if let (Some(app), Some(main)) = (APP_HANDLE.get(), MAIN_HWND_RAW.get()) {
                 if *main == hwnd.0 as isize {
-                    match id {
-                        BTN_PREV => {
-                            if let (Some(domain), Some(engine)) = (
-                                app.try_state::<PlaybackDomainState>(),
-                                app.try_state::<AudioEngineState>(),
-                            ) {
-                                if crate::playback_control::previous(&domain, &engine, app) {
-                                    emit_domain_changed(app);
-                                }
-                            }
-                            return LRESULT(0);
-                        }
-                        BTN_NEXT => {
-                            if let (Some(domain), Some(engine)) = (
-                                app.try_state::<PlaybackDomainState>(),
-                                app.try_state::<AudioEngineState>(),
-                            ) {
-                                if crate::playback_control::next(&domain, &engine, app) {
-                                    emit_domain_changed(app);
-                                }
-                            }
-                            return LRESULT(0);
-                        }
-                        BTN_PLAY_PAUSE => {
-                            let engine = match app.try_state::<AudioEngineState>() {
-                                Some(s) => s,
-                                None => return LRESULT(0),
-                            };
-                            let domain = app.try_state::<PlaybackDomainState>();
-
-                            let (is_playing, has_loaded_source) = engine
-                                .lock()
-                                .ok()
-                                .and_then(|e| {
-                                    e.state
-                                        .lock()
-                                        .ok()
-                                        .map(|s| (s.is_playing, s.duration_secs > 0.0))
-                                })
-                                .unwrap_or((false, false));
-
-                            if is_playing {
-                                if let Ok(engine) = engine.lock() {
-                                    engine.send(AudioCommand::Pause);
-                                }
-                                return LRESULT(0);
-                            }
-
-                            if has_loaded_source {
-                                if let Ok(engine) = engine.lock() {
-                                    engine.send(AudioCommand::Resume);
-                                }
-                                return LRESULT(0);
-                            }
-
-                            if let Some(domain) = domain {
-                                let idx = domain.0.lock().ok().map(|d| d.index).unwrap_or(0);
-                                if crate::playback_control::play_index(idx, &domain, &engine, app) {
-                                    emit_domain_changed(app);
-                                }
-                            }
-                            return LRESULT(0);
-                        }
-                        _ => {}
+                    use bayin_system_media::models::MediaControlEventType;
+                    let action = match id {
+                        BTN_PREV => Some(MediaControlEventType::Previous),
+                        BTN_NEXT => Some(MediaControlEventType::Next),
+                        BTN_PLAY_PAUSE => Some(MediaControlEventType::PlayPause),
+                        _ => None,
+                    };
+                    if let Some(action) = action {
+                        crate::playback_control::system_action(app, action);
+                        return LRESULT(0);
                     }
                 }
             }
@@ -480,7 +404,7 @@ fn subclass(hwnd: HWND, app: tauri::AppHandle) {
     }
 
     unsafe {
-        let old = SetWindowLongPtrW(hwnd, GWLP_WNDPROC, wndproc as isize);
+        let old = SetWindowLongPtrW(hwnd, GWLP_WNDPROC, wndproc as *const () as isize);
         let _ = OLD_WNDPROC.set(old);
     }
 }

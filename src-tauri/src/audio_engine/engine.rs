@@ -5,20 +5,17 @@ use serde::Serialize;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter};
-#[cfg(target_os = "android")]
 use tauri::Manager;
+use bayin_playback::{Direction, PlaybackCommand, QueueState};
 
 use super::decoder::AudioDecoder;
 use super::dsp::Equalizer;
 use super::fft::FftProcessor;
 use super::output::AudioOutput;
 use super::resampler::AudioResampler;
-#[cfg(target_os = "android")]
-use crate::audio_engine::AudioEngineState;
-#[cfg(target_os = "android")]
 use crate::playback::PlaybackDomainState;
-#[cfg(target_os = "android")]
 use crate::playback_control;
+use super::source::AudioSource;
 
 const FADE_OUT_MS: f32 = 150.0;
 const FADE_IN_MS: f32 = 50.0;  // 减少淡入时间到 50ms，加快播放响应
@@ -28,11 +25,6 @@ const CMD_CHANNEL_CAP: usize = 256;
 enum FadeAction {
     Pause,
     Stop,
-    PlayNext {
-        source: String,
-        headers: Option<Vec<(String, String)>>,
-        cache: Option<(String, String)>,
-    },
 }
 
 enum FadeState {
@@ -42,18 +34,7 @@ enum FadeState {
 }
 
 pub enum AudioCommand {
-    Play {
-        source: String,
-        /// 附加请求头（如 WebDAV Basic Auth），跨平台透传到 HTTP 音源
-        headers: Option<Vec<(String, String)>>,
-        /// 可选 Range 稀疏缓存身份 (server_id, song_id)。仅流媒体曲目有值，
-        /// 用于把播放下载的字节写透到进程级 Range 缓存（A5）；None 时不写透。
-        cache: Option<(String, String)>,
-    },
-    Pause,
-    Resume,
-    Stop,
-    Seek { position_secs: f64 },
+    Playback(PlaybackCommand),
     #[cfg(target_os = "android")]
     RefreshOutput,
     SetVolume { volume: f32 },
@@ -68,6 +49,7 @@ pub struct PlaybackState {
     pub position_secs: f64,
     pub duration_secs: f64,
     pub volume: f32,
+    pub session_id: u64,
 }
 
 impl Default for PlaybackState {
@@ -77,6 +59,7 @@ impl Default for PlaybackState {
             position_secs: 0.0,
             duration_secs: 0.0,
             volume: 1.0,
+            session_id: 0,
         }
     }
 }
@@ -102,6 +85,9 @@ struct ErrorPayload {
 #[derive(Clone, Serialize)]
 struct StateChangedPayload {
     is_playing: bool,
+    position: f64,
+    duration: f64,
+    session_id: u64,
 }
 
 pub struct AudioEngine {
@@ -112,12 +98,7 @@ pub struct AudioEngine {
 impl AudioEngine {
     pub fn new(app_handle: AppHandle) -> Self {
         let (cmd_tx, cmd_rx) = crossbeam_channel::bounded(CMD_CHANNEL_CAP);
-        let state = Arc::new(Mutex::new(PlaybackState {
-            is_playing: false,
-            position_secs: 0.0,
-            duration_secs: 0.0,
-            volume: 1.0,
-        }));
+        let state = Arc::new(Mutex::new(PlaybackState::default()));
         let state_clone = state.clone();
 
         std::thread::Builder::new()
@@ -138,11 +119,18 @@ impl AudioEngine {
             );
         }
     }
+
+    pub fn try_send(&self, cmd: AudioCommand) -> Result<(), String> {
+        self.cmd_tx.try_send(cmd).map_err(|_| "Audio command queue is unavailable".into())
+    }
 }
 
 // ── AudioThreadState ────────────────────────────────────────────
 
 struct AudioThreadState {
+    queue: QueueState,
+    restoration_position: f64,
+    loaded_track: Option<String>,
     decoder: Option<AudioDecoder>,
     output: Option<AudioOutput>,
     eq: Equalizer,
@@ -162,6 +150,7 @@ struct AudioThreadState {
     pause_target_secs: Option<f64>,
 
     last_time_emit: Instant,
+    last_media_second: u64,
     last_fft_emit: Instant,
     session_id: u64,
     last_emitted_pos: f64,
@@ -174,6 +163,9 @@ struct AudioThreadState {
 impl AudioThreadState {
     fn new() -> Self {
         Self {
+            queue: QueueState::default(),
+            restoration_position: 0.0,
+            loaded_track: None,
             decoder: None,
             output: None,
             eq: Equalizer::new(44100, 2),
@@ -193,6 +185,7 @@ impl AudioThreadState {
             pause_target_secs: None,
 
             last_time_emit: Instant::now(),
+            last_media_second: u64::MAX,
             last_fft_emit: Instant::now(),
             session_id: 0,
             last_emitted_pos: 0.0,
@@ -255,7 +248,167 @@ impl AudioThreadState {
     }
 
     fn emit_state_changed(&self, app_handle: &AppHandle, playing: bool) {
-        let _ = app_handle.emit("audio:state_changed", StateChangedPayload { is_playing: playing });
+        let position = self.playback_position();
+        let _ = app_handle.emit("audio:state_changed", StateChangedPayload {
+            is_playing: playing, position, duration: self.duration_secs, session_id: self.session_id,
+        });
+        if self.loaded_track.is_some() {
+            playback_control::publish_status(app_handle, playing, position);
+        }
+    }
+
+    fn publish_queue(&mut self, app: &AppHandle) {
+        self.queue.revision += 1;
+        self.queue.session_id = self.session_id;
+        if let Some(domain) = app.try_state::<PlaybackDomainState>() {
+            *domain.0.lock().unwrap_or_else(|err| err.into_inner()) = self.queue.clone();
+        }
+        let _ = app.emit("playback:queue", &self.queue);
+    }
+
+    fn start_track(&mut self, index: usize, position: f64, state: &Arc<Mutex<PlaybackState>>, app: &AppHandle) -> bool {
+        let Some(track) = self.queue.tracks.get(index).cloned() else { return false; };
+        let source = playback_control::resolve_source(app, &track.source);
+        self.queue.index = index;
+        self.restoration_position = 0.0;
+        self.loaded_track = None;
+        self.pause_target_secs = None;
+        self.end_pending = false;
+        self.pending_samples.clear();
+        self.fft_proc.reset();
+        self.bump_session();
+        if let Ok(mut snapshot) = state.lock() { snapshot.session_id = self.session_id; }
+        self.publish_queue(app);
+        let started = match source {
+            Ok(source) => self.execute_play(source, true, state, app),
+            Err(message) => {
+                let _ = app.emit("audio:error", ErrorPayload { message });
+                false
+            }
+        };
+        if !started {
+            self.decoder = None;
+            self.reset_output_state();
+            self.is_playing = false;
+            self.duration_secs = track.duration_secs.max(0.0);
+            self.set_unloaded_position(position, state, app);
+            playback_control::clear_media(app);
+            return false;
+        }
+        self.loaded_track = Some(track.id.clone());
+        self.last_media_second = u64::MAX;
+        self.last_emitted_pos = 0.0;
+        if position > 0.0 {
+            self.handle_seek(position, state);
+            self.emit_state_changed(app, true);
+        }
+        playback_control::publish_track(app, &track, self.duration_secs, self.playback_position());
+        if let bayin_playback::SourceRef::Stream { server_id, song_id } = &track.source {
+            if self.duration_secs > 0.0 {
+                playback_control::backfill_duration(app, server_id, song_id, self.duration_secs);
+            }
+        }
+        if position == 0.0 { playback_control::record_play(app, &track.id); }
+        true
+    }
+
+    fn handle_playback(&mut self, command: PlaybackCommand, state: &Arc<Mutex<PlaybackState>>, app: &AppHandle) {
+        match command {
+            PlaybackCommand::Restore { tracks, index, mode, position_secs } => {
+                if self.queue.revision != 0 { return; }
+                self.queue.replace(tracks, index);
+                self.queue.mode = mode;
+                let duration = self.queue.tracks.get(self.queue.index).map_or(0.0, |track| track.duration_secs.max(0.0));
+                self.duration_secs = duration;
+                self.publish_queue(app);
+                self.set_unloaded_position(position_secs, state, app);
+                return;
+            }
+            PlaybackCommand::PlayQueue { tracks, index } => {
+                if index >= tracks.len() { return; }
+                self.queue.replace(tracks, index);
+                self.start_track(index, 0.0, state, app);
+                return;
+            }
+            PlaybackCommand::PlayIndex { index } => { self.start_track(index, 0.0, state, app); return; }
+            PlaybackCommand::PlayOrAppend { track } => {
+                let id = track.id.clone();
+                self.queue.append(vec![track]);
+                if let Some(index) = self.queue.tracks.iter().position(|track| track.id == id) {
+                    self.start_track(index, 0.0, state, app);
+                }
+                return;
+            }
+            PlaybackCommand::Next | PlaybackCommand::Previous => {
+                let direction = if matches!(command, PlaybackCommand::Next) { Direction::Next } else { Direction::Previous };
+                if let Some(index) = self.queue.advance(direction, rand::random()) { self.start_track(index, 0.0, state, app); }
+                return;
+            }
+            PlaybackCommand::TogglePlay if self.is_playing && !matches!(self.fade_state, FadeState::FadingOut { action: FadeAction::Pause, .. }) => {
+                self.handle_pause(state, app);
+                return;
+            }
+            PlaybackCommand::TogglePlay | PlaybackCommand::Play => {
+                if self.decoder.is_some() && self.output.is_some() && self.queue.tracks.get(self.queue.index).is_some_and(|track| self.loaded_track.as_ref() == Some(&track.id)) {
+                    self.handle_resume(state, app);
+                } else {
+                    let position = if self.loaded_track.is_some() { self.playback_position() } else { self.restoration_position };
+                    self.start_track(self.queue.index, position, state, app);
+                }
+                return;
+            }
+            PlaybackCommand::Pause => { self.handle_pause(state, app); return; }
+            PlaybackCommand::Stop => {
+                self.loaded_track = None;
+                self.restoration_position = 0.0;
+                self.handle_stop(state, app);
+                playback_control::clear_media(app);
+                return;
+            }
+            PlaybackCommand::Seek { position_secs } => {
+                if position_secs.is_finite() {
+                    if self.loaded_track.is_some() {
+                        self.handle_seek(position_secs, state);
+                        self.emit_state_changed(app, self.is_playing);
+                    } else {
+                        self.set_unloaded_position(position_secs, state, app);
+                    }
+                }
+                return;
+            }
+            PlaybackCommand::SetPlayMode { mode } => self.queue.mode = mode,
+            PlaybackCommand::Append { tracks } => self.queue.append(tracks),
+            PlaybackCommand::PlayNext { track } => self.queue.insert_next(track),
+            PlaybackCommand::Remove { index } => {
+                if self.queue.remove(index) {
+                    self.loaded_track = None;
+                    self.restoration_position = 0.0;
+                    self.handle_stop(state, app);
+                    playback_control::clear_media(app);
+                }
+            }
+            PlaybackCommand::Clear => {
+                self.queue.replace(Vec::new(), 0);
+                self.loaded_track = None;
+                self.restoration_position = 0.0;
+                self.handle_stop(state, app);
+                playback_control::clear_media(app);
+            }
+        }
+        self.publish_queue(app);
+    }
+
+    fn set_unloaded_position(&mut self, position: f64, state: &Arc<Mutex<PlaybackState>>, app: &AppHandle) {
+        self.restoration_position = if self.queue.tracks.is_empty() {
+            0.0
+        } else if self.duration_secs > 0.0 {
+            position.clamp(0.0, self.duration_secs)
+        } else {
+            position.max(0.0)
+        };
+        self.position_secs = self.restoration_position;
+        update_state(state, false, self.position_secs, self.duration_secs, self.volume);
+        self.emit_state_changed(app, false);
     }
 
     // ── core operations ──
@@ -263,9 +416,7 @@ impl AudioThreadState {
     /// Open a new source and set up output. Returns true on success.
     fn execute_play(
         &mut self,
-        source: &str,
-        headers: Option<&[(String, String)]>,
-        cache: Option<&(String, String)>,
+        source: AudioSource,
         with_fade_in: bool,
         state: &Arc<Mutex<PlaybackState>>,
         app_handle: &AppHandle,
@@ -277,7 +428,7 @@ impl AudioThreadState {
         self.is_playing = false;
         self.position_secs = 0.0;
 
-        let dec = match AudioDecoder::open_with_headers(source, headers, cache) {
+        let dec = match source.open().and_then(|(reader, extension)| AudioDecoder::open(reader, extension.as_deref())) {
             Ok(d) => d,
             Err(e) => {
                 log::warn!("[AudioEngine] 打开音源失败: {}", e);
@@ -314,6 +465,7 @@ impl AudioThreadState {
         {
             let mut new_eq = Equalizer::new(effective_rate, actual_channels);
             new_eq.set_enabled(self.eq.is_enabled());
+            new_eq.set_gains(&self.eq.gains());
             std::mem::swap(&mut self.eq, &mut new_eq);
         }
 
@@ -426,7 +578,8 @@ impl AudioThreadState {
 
         // CRITICAL: Drop the old stream immediately to stop error callbacks
         let was_playing = self.is_playing;
-        let position = self.position_secs;
+        let position = self.playback_position();
+        self.position_secs = position;
         self.output = None; // This drops the stream and stops error callbacks
 
         // Cooldown: don't retry more than once per 2 seconds
@@ -496,13 +649,7 @@ impl AudioThreadState {
     ) {
         while let Ok(cmd) = cmd_rx.try_recv() {
             match cmd {
-                AudioCommand::Play { source, headers, cache } => {
-                    self.handle_play(&source, headers.as_deref(), cache.as_ref(), state, app_handle)
-                }
-                AudioCommand::Pause => self.handle_pause(state, app_handle),
-                AudioCommand::Resume => self.handle_resume(state, app_handle),
-                AudioCommand::Stop => self.handle_stop(state, app_handle),
-                AudioCommand::Seek { position_secs } => self.handle_seek(position_secs, state),
+                AudioCommand::Playback(command) => self.handle_playback(command, state, app_handle),
                 #[cfg(target_os = "android")]
                 AudioCommand::RefreshOutput => self.handle_refresh_output(state, app_handle),
                 AudioCommand::SetVolume { volume } => {
@@ -519,53 +666,6 @@ impl AudioThreadState {
                 AudioCommand::SetEqEnabled { enabled } => self.eq.set_enabled(enabled),
                 AudioCommand::EnableVisualization { enabled } => self.fft_proc.set_enabled(enabled),
             }
-        }
-    }
-
-    fn handle_play(
-        &mut self,
-        source: &str,
-        headers: Option<&[(String, String)]>,
-        cache: Option<&(String, String)>,
-        state: &Arc<Mutex<PlaybackState>>,
-        app_handle: &AppHandle,
-    ) {
-        self.pause_target_secs = None;
-        let was_draining = self.end_pending;
-        self.end_pending = false;
-
-        if self.is_playing {
-            if was_draining {
-                if let Some(ref out) = self.output {
-                    out.flush();
-                }
-                self.pending_samples.clear();
-                self.bump_session();
-                if self.execute_play(source, headers, cache, true, state, app_handle) {
-                    self.last_emitted_pos = 0.0;
-                }
-                self.pending_samples.clear();
-                return;
-            }
-            // Currently playing: fade out then switch
-            if let Some(ref out) = self.output {
-                out.flush();
-            }
-            self.fade_state = FadeState::FadingOut {
-                gain: self.current_gain(),
-                step: fade_step(FADE_OUT_MS, self.out_rate(), self.out_ch()),
-                action: FadeAction::PlayNext {
-                    source: source.to_string(),
-                    headers: headers.map(|h| h.to_vec()),
-                    cache: cache.cloned(),
-                },
-            };
-        } else {
-            self.bump_session();
-            if self.execute_play(source, headers, cache, true, state, app_handle) {
-                self.last_emitted_pos = 0.0;
-            }
-            self.pending_samples.clear();
         }
     }
 
@@ -650,7 +750,7 @@ impl AudioThreadState {
                 self.position_secs = 0.0;
                 self.duration_secs = 0.0;
                 self.fade_state = FadeState::None;
-                self.fft_proc.set_enabled(false);
+                self.fft_proc.reset();
                 update_state(state, false, 0.0, 0.0, self.volume);
                 self.emit_state_changed(app_handle, false);
                 return;
@@ -672,7 +772,7 @@ impl AudioThreadState {
             self.position_secs = 0.0;
             self.duration_secs = 0.0;
             self.fade_state = FadeState::None;
-            self.fft_proc.set_enabled(false);
+            self.fft_proc.reset();
             update_state(state, false, 0.0, 0.0, self.volume);
             self.emit_state_changed(app_handle, false);
         }
@@ -728,10 +828,7 @@ impl AudioThreadState {
         state: &Arc<Mutex<PlaybackState>>,
         app_handle: &AppHandle,
     ) {
-        self.pause_target_secs = None;
-        self.end_pending = false;
-
-        if self.decoder.is_none() {
+        if self.decoder.is_none() || self.end_pending || matches!(self.fade_state, FadeState::FadingOut { .. }) {
             return;
         }
 
@@ -750,7 +847,7 @@ impl AudioThreadState {
     }
 
     /// Decode and feed output. Returns true when a fade-out completed.
-    fn decode_and_feed(&mut self, app_handle: &AppHandle) -> bool {
+    fn decode_and_feed(&mut self, state: &Arc<Mutex<PlaybackState>>, app_handle: &AppHandle) -> bool {
         if !self.is_playing {
             return false;
         }
@@ -779,9 +876,7 @@ impl AudioThreadState {
                 Ok(true) => return true,
                 Ok(false) => {},
                 Err(message) => {
-                    self.end_pending = false;
-                    self.is_playing = false;
-                    let _ = app_handle.emit("audio:error", ErrorPayload { message });
+                    self.fail_playback(message, state, app_handle);
                     return false;
                 }
             }
@@ -848,15 +943,26 @@ impl AudioThreadState {
                     return false;
                 }
                 Err(e) => {
-                    self.is_playing = false;
-                    self.fade_state = FadeState::None;
-                    let _ = app_handle.emit("audio:error", ErrorPayload { message: e });
+                    self.fail_playback(e, state, app_handle);
                     return false;
                 }
             }
         }
 
         false
+    }
+
+    fn fail_playback(&mut self, message: String, state: &Arc<Mutex<PlaybackState>>, app: &AppHandle) {
+        self.restoration_position = self.playback_position();
+        self.position_secs = self.restoration_position;
+        self.is_playing = false;
+        self.end_pending = false;
+        self.decoder = None;
+        self.reset_output_state();
+        update_state(state, false, self.position_secs, self.duration_secs, self.volume);
+        self.emit_state_changed(app, false);
+        self.loaded_track = None;
+        let _ = app.emit("audio:error", ErrorPayload { message });
     }
 
     fn process_resampler(&mut self, out_channels: usize) -> Result<bool, String> {
@@ -945,17 +1051,9 @@ impl AudioThreadState {
                 self.duration_secs = 0.0;
                 self.last_emitted_pos = 0.0;
                 self.fade_state = FadeState::None;
-                self.fft_proc.set_enabled(false);
+                self.fft_proc.reset();
                 update_state(state, false, 0.0, 0.0, self.volume);
                 self.emit_state_changed(app_handle, false);
-            }
-            FadeAction::PlayNext { source, headers, cache } => {
-                self.pause_target_secs = None;
-                self.bump_session();
-                if self.execute_play(&source, headers.as_deref(), cache.as_ref(), true, state, app_handle) {
-                    self.last_emitted_pos = 0.0;
-                }
-                self.pending_samples.clear();
             }
         }
     }
@@ -981,12 +1079,9 @@ impl AudioThreadState {
             return;
         }
 
-        #[cfg(target_os = "android")]
-        {
-            if self.try_android_auto_advance(state, app_handle) {
-                self.pending_samples.clear();
-                return;
-            }
+        if let Some(index) = self.queue.advance(Direction::Ended, rand::random()) {
+            self.start_track(index, 0.0, state, app_handle);
+            return;
         }
 
         self.end_pending = false;
@@ -1002,57 +1097,6 @@ impl AudioThreadState {
         );
         let _ = app_handle.emit("audio:ended", ());
         self.emit_state_changed(app_handle, false);
-    }
-
-    #[cfg(target_os = "android")]
-    fn try_android_auto_advance(&mut self, state: &Arc<Mutex<PlaybackState>>, app_handle: &AppHandle) -> bool {
-        let domain = match app_handle.try_state::<PlaybackDomainState>() {
-            Some(s) => s,
-            None => {
-                self.end_pending = false;
-                self.is_playing = false;
-                self.pause_target_secs = None;
-                self.fade_state = FadeState::None;
-                update_state(
-                    state,
-                    false,
-                    self.duration_secs,
-                    self.duration_secs,
-                    self.volume,
-                );
-                return false;
-            }
-        };
-        let engine = match app_handle.try_state::<AudioEngineState>() {
-            Some(s) => s,
-            None => return false,
-        };
-
-        if !playback_control::next(&domain, &engine, app_handle) {
-            return false;
-        }
-
-        let (index, track_id) = {
-            let d = match domain.0.lock() {
-                Ok(guard) => guard,
-                Err(e) => {
-                    log::error!("Failed to lock domain: {}", e);
-                    return false;
-                }
-            };
-            if d.queue.is_empty() || d.index >= d.queue.len() {
-                (0, String::new())
-            } else {
-                (d.index, d.queue[d.index].id.clone())
-            }
-        };
-        if !track_id.is_empty() {
-            let _ = app_handle.emit(
-                "playback:domain_changed",
-                serde_json::json!({ "index": index, "track_id": track_id }),
-            );
-        }
-        true
     }
 
     /// Emit time event ~4 Hz.
@@ -1088,6 +1132,10 @@ impl AudioThreadState {
                 session_id: self.session_id,
             },
         );
+        if playback_pos.floor() as u64 != self.last_media_second && self.loaded_track.is_some() {
+            self.last_media_second = playback_pos.floor() as u64;
+            playback_control::publish_status(app_handle, true, playback_pos);
+        }
         self.last_time_emit = Instant::now();
     }
 
@@ -1124,7 +1172,7 @@ fn audio_thread(
         s.handle_output_error(&state, &app_handle);
         s.handle_cmds(&cmd_rx, &state, &app_handle);
 
-        let fade_completed = s.decode_and_feed(&app_handle);
+        let fade_completed = s.decode_and_feed(&state, &app_handle);
 
         if fade_completed {
             s.handle_fade_completion(&state, &app_handle);

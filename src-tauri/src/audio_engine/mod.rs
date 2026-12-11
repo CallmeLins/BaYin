@@ -5,6 +5,7 @@ pub mod fft;
 pub mod http_source;
 pub mod output;
 pub mod resampler;
+pub(crate) mod source;
 
 use engine::AudioEngine;
 use std::sync::Mutex;

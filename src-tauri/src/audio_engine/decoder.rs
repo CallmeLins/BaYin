@@ -1,4 +1,3 @@
-use std::fs::File;
 use symphonia::core::audio::{AudioBufferRef, Signal};
 use symphonia::core::codecs::{DecoderOptions, CODEC_TYPE_NULL};
 use symphonia::core::errors::Error as SymphoniaError;
@@ -8,7 +7,7 @@ use symphonia::core::meta::MetadataOptions;
 use symphonia::core::probe::Hint;
 use symphonia::core::units::Time;
 
-use super::http_source::HttpStreamSource;
+use symphonia::core::io::MediaSource;
 
 pub struct DecodedInfo {
     pub sample_rate: u32,
@@ -24,39 +23,10 @@ pub struct AudioDecoder {
 }
 
 impl AudioDecoder {
-    /// Open a local file or HTTP URL for decoding.
-    #[allow(dead_code)]
-    pub fn open(source: &str) -> Result<Self, String> {
-        Self::open_with_headers(source, None, None)
-    }
-
-    /// Open a local file or HTTP URL for decoding, with optional request headers
-    /// (used by authenticated sources such as WebDAV).
-    ///
-    /// `cache`: 可选的 Range 稀疏缓存身份 `(server_id, song_id)`（A5）。HTTP 流
-    /// 在播放下载字节时会写透到该进程级缓存；None 则维持原有临时缓存行为。
-    pub fn open_with_headers(
-        source: &str,
-        headers: Option<&[(String, String)]>,
-        cache: Option<&(String, String)>,
-    ) -> Result<Self, String> {
-        let mss = if source.starts_with("http://") || source.starts_with("https://") {
-            // HTTP source: stream via sequential reads (not full download)
-            let http_source = HttpStreamSource::open_with_headers(source, headers, cache)?;
-            MediaSourceStream::new(Box::new(http_source), Default::default())
-        } else {
-            // Local file
-            let file =
-                File::open(source).map_err(|e| format!("Failed to open file '{}': {}", source, e))?;
-            MediaSourceStream::new(Box::new(file), Default::default())
-        };
-
+    pub fn open(source: Box<dyn MediaSource>, extension: Option<&str>) -> Result<Self, String> {
+        let mss = MediaSourceStream::new(source, Default::default());
         let mut hint = Hint::new();
-        // Try to extract extension from source path
-        if let Some(ext) = std::path::Path::new(source)
-            .extension()
-            .and_then(|e| e.to_str())
-        {
+        if let Some(ext) = extension {
             hint.with_extension(ext);
         }
 

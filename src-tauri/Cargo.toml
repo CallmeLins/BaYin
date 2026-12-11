@@ -84,6 +84,7 @@ keyring = { version = "4", features = ["v1"], optional = true }
 # Android 专用依赖
 [target.'cfg(target_os = "android")'.dependencies]
 jni = "0.21"
+tauri-plugin-fs = "2"
 
 [target.'cfg(target_os = "windows")'.dependencies]
 haze = "=0.3.0"

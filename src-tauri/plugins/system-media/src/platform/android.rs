@@ -368,8 +368,7 @@ pub extern "system" fn Java_app_tauri_bayin_systemmedia_SystemMediaBridge_native
     _env: JNIEnv,
     _class: JClass,
 ) {
-    // No-op: the audio engine watches device routing on its own (cpal).
-    // Kept so the Kotlin side's declared `external fun` resolves.
+    emit(MediaControlEventType::RefreshOutput);
 }
 
 /// Register (or clear, when `callback` is null) a `java.lang.Runnable` that
